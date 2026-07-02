@@ -1,4 +1,4 @@
-# ESP32 Flight Tracker ✈️
+# ESP32 Flight Tracker 
 
 <div align="center">
   <img src="images/screenshot_20260702_210041.png" alt="Flight Tracker Detailed View" width="400" style="border-radius: 8px;">
@@ -32,8 +32,10 @@ It was originally built as a module for a custom handheld game console, but has 
 ## Screenshots
 
 <div align="center">
-  <img src="images/screenshot_20260702_205933.png" alt="Dense Air Traffic over Istanbul" width="350" style="border-radius: 8px; margin-right: 10px;">
-  <img src="images/screenshot_20260702_205854.png" alt="Global World Map View" width="350" style="border-radius: 8px;">
+  <img src="images/screenshot_20260702_205854.png" alt="Global World Map View" width="350" style="border-radius: 8px; margin-right: 10px;">
+  <img src="images/screenshot_20260702_205933.png" alt="Dense Air Traffic over Istanbul" width="350" style="border-radius: 8px;">
+  <br>
+  <i>Left: Global world map | Right: Dense air traffic rendering over Istanbul</i>
 </div>
 <br>
 
