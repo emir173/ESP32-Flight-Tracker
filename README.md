@@ -1,5 +1,9 @@
 # ESP32 Flight Tracker ✈️
 
+<div align="center">
+  <img src="images/screenshot_20260702_210041.png" alt="Flight Tracker Detailed View" width="400" style="border-radius: 8px;">
+</div>
+
 A near real-time, live Flight Tracker built for the ESP32-S3. This project utilizes the OpenSky Network API to fetch live aircraft data (polling every 120 seconds) and renders them on a beautiful dual-screen setup (TFT + OLED) with a dual-core architecture. 
 
 It was originally built as a module for a custom handheld game console, but has been extracted here as a standalone project for anyone to build and enjoy!
@@ -24,6 +28,14 @@ It was originally built as a module for a custom handheld game console, but has 
   - The currently selected aircraft is always drawn on top, ensuring you never lose your tracked flight in crowded airspaces.
 - **Persistent Tracking:**
   - When the OpenSky API refetches data (every 120s), the tracker remembers your selected aircraft by its unique ICAO24 transponder code, re-selecting it seamlessly.
+
+## Screenshots
+
+<div align="center">
+  <img src="images/screenshot_20260702_205933.png" alt="Dense Air Traffic over Istanbul" width="350" style="border-radius: 8px; margin-right: 10px;">
+  <img src="images/screenshot_20260702_205854.png" alt="Global World Map View" width="350" style="border-radius: 8px;">
+</div>
+<br>
 
 ## Project Structure 
 
