@@ -1,18 +1,18 @@
-// ============================================================
-//  E-OS FLIGHT TRACKER — OpenSky Network Uçak Takibi
+﻿// ============================================================
+//  ESP32 FLIGHT TRACKER V1.1 — OpenSky Network Aircraft Tracking
 //  ESP32-S3 N16R8 · 160x128 TFT + 128x64 OLED
 //
-//  Bu firmware E-OS launcher'dan OTA ile yüklenir (flight.bin).
-//  OpenSky Network API'sinden gerçek uçak verisi çeker.
+//  Standalone Port. Fetches real aircraft data from OpenSky API.
 //
-//  Kontroller:
-//    Joystick <> : Haritayı doğu/batı kaydır (pan)
-//    Joystick ^v : Haritayı kuzey/güney kaydır (pan)
-//    Joystick SW : Reset viewport (Türkiye'ye dön)
+//  Controls:
+//    Joystick <> : Pan map (East/West)
+//    Joystick ^v : Pan map (North/South)
+//    Joystick SW : Reset viewport to default center
 //    BTN_A : Zoom in (+)
 //    BTN_B : Zoom out (-)
-//    BTN_C : En yakın uçağı seç / seçimi kaldır
-//  Gereksinim: ArduinoJson kütüphanesi (Benoit Blanchon v7.x)
+//    BTN_C : Select nearest aircraft / Deselect
+//
+//  Requirement: ArduinoJson library (Benoit Blanchon v7.x)
 // ============================================================
 
 #include "flight_internal.h"
@@ -20,7 +20,7 @@
 #include <SD.h>
 
 // ══════════════════════════════════════════════════════════════
-//  GLOBAL TANIMLAMALAR
+//  GLOBAL DEFINITIONS
 // ══════════════════════════════════════════════════════════════
 TFT_eSPI tft = TFT_eSPI();
 TFT_eSprite spr = TFT_eSprite(&tft);
@@ -37,15 +37,15 @@ int       g_joyCenterX = 0;
 int       g_joyCenterY = 0;
 bool      g_dataValid = false;
 uint32_t  g_lastUpdate_ms = 0;
-bool      g_polling = false;       // Poll sırasında UPDATING göstergesi
+bool      g_polling = false;       // UPDATING indicator during poll
 SemaphoreHandle_t g_aircraftMutex = NULL;
 TaskHandle_t g_fetchTaskHandle = NULL;
 
-// ─── Poll zamanlayıcı ───
+// ─── Poll timer ───
 static uint32_t s_lastPoll = 0;
 static bool     s_firstPollDone = false;
 
-// ─── Render zamanlayıcı ───
+// ─── Render timer ───
 static uint32_t s_lastRender = 0;
 
 void netFetchTask(void *pvParameters) {
@@ -59,219 +59,202 @@ void netFetchTask(void *pvParameters) {
                 s_firstPollDone = true;
             }
         }
-        vTaskDelay(100 / portTICK_PERIOD_MS); // 100ms'de bir kontrol et
+        vTaskDelay(100 / portTICK_PERIOD_MS); // Check every 100ms
     }
 }
 
 // ══════════════════════════════════════════════════════════════
-//  setup — Donanım başlatma + WiFi + ilk veri
+//  setup — Hardware init + WiFi + initial data
 // ══════════════════════════════════════════════════════════════
 void setup() {
     g_aircraftMutex = xSemaphoreCreateMutex();
     
     Serial.begin(115200);
-    delay(500);
+    delay(300);
     Serial.println();
     Serial.println("==================================");
-    Serial.println("  E-OS FLIGHT TRACKER starting...");
+    Serial.println("  ESP32 FLIGHT TRACKER starting...");
     Serial.println("==================================");
     Serial.flush();
 
-    // ─── Pin modları ───
-    Serial.println("[SETUP] Pin modlari...");
-    Serial.flush();
+    // ─── Pin modes ───
     pinMode(BTN_A, INPUT_PULLUP);
     pinMode(BTN_B, INPUT_PULLUP);
     pinMode(BTN_C, INPUT_PULLUP);
+    pinMode(BTN_D, INPUT_PULLUP);
     pinMode(JOY_SW, INPUT_PULLUP);
     pinMode(BUZZER, OUTPUT);
     digitalWrite(BUZZER, LOW);
     pinMode(TFT_CS, OUTPUT); digitalWrite(TFT_CS, HIGH);
+    pinMode(SD_CS, OUTPUT); digitalWrite(SD_CS, HIGH);
     
-    // ─── SD Kart Başlatma ───
-    pinMode(SD_CS, OUTPUT);
-    digitalWrite(SD_CS, HIGH); // Önce HIGH yapıp TFT'nin SPI'ı kullanmasını güvenceye alalım
-
-    Serial.println("[SETUP] Pin modlari OK");
-    Serial.flush();
-
     // ─── I2C (OLED) ───
-    Serial.println("[SETUP] I2C...");
-    Serial.flush();
     Wire.begin(I2C_SDA, I2C_SCL);
     Wire.setClock(400000);
-    Serial.println("[SETUP] I2C OK");
-    Serial.flush();
 
     SPI.begin(SPI_SCK, SPI_MISO, SPI_MOSI, -1);
-    delay(50);
-    
-    // SD Kart Başlatma & PSRAM'e Yükleme (Hata durumunda 3 kez tekrar dener)
+    delay(20);
+
+    // ─── Start WiFi NOW (non-blocking) — during SD card loading
+    //    It will connect in the background. WiFi uses radio, SD uses SPI
+    //    → No conflicts, they run in parallel!
+    Serial.println("[SETUP] WiFi starting in background...");
+    netBeginWiFi();
+
+    // SD Card Init & Loading into PSRAM (Retries up to 3 times)
     bool sdOk = false;
     for (int i = 0; i < 3; i++) {
-        if (SD.begin(SD_CS, SPI, 10000000)) {
+        if (SD.begin(SD_CS, SPI, 40000000)) {
             sdOk = true;
             break;
         }
-        delay(300); // Başarısız olursa 300ms bekle ve tekrar dene
+        delay(200);
     }
 
     if (sdOk) {
         Serial.println("[SETUP] SD Card OK");
-        // Regional harita (Türkiye 2048x1024, 4MB)
+
+        // Regional map (2560x1280, 6.5MB) — DIRECT to PSRAM, 64KB chunk
+        // NO intermediate buffer (no memcpy overhead), vTaskDelay gives time to WiFi task
         if (SD.exists("/regional.bin")) {
             File f = SD.open("/regional.bin", FILE_READ);
             size_t mapSize = f.size();
-            Serial.printf("[SETUP] Regional harita: %d bytes\n", mapSize);
-            g_psramMap = (uint16_t*)heap_caps_malloc(mapSize, MALLOC_CAP_SPIRAM);
+            Serial.printf("[SETUP] Regional map: %d bytes\n", mapSize);
+            // 32-bit aligned: memcpy uses word-aligned optimizations
+            g_psramMap = (uint16_t*)heap_caps_malloc(mapSize, 
+                MALLOC_CAP_SPIRAM | MALLOC_CAP_32BIT);
             if (g_psramMap) {
-                f.read((uint8_t*)g_psramMap, mapSize);
-                Serial.println("[SETUP] Regional harita PSRAM'e yuklendi.");
+                uint32_t mapStart = millis();
+                size_t offset = 0;
+                uint8_t *dst = (uint8_t*)g_psramMap;
+                while (offset < mapSize) {
+                    // 64KB chunk — larger chunk = less SPI command overhead
+                    size_t chunk = (mapSize - offset < 65536) ? (mapSize - offset) : 65536;
+                    size_t got = f.read(dst + offset, chunk);
+                    offset += got;
+                    if (got == 0) break;
+                    vTaskDelay(1);  // Feed WDT + advance WiFi task
+                }
+                Serial.printf("[SETUP] Regional loaded to PSRAM (%.2f s)\n",
+                              (millis() - mapStart) / 1000.0);
             } else {
-                Serial.println("[SETUP] HATA: Regional PSRAM yetersiz!");
+                Serial.println("[SETUP] ERROR: Insufficient PSRAM for Regional map!");
             }
             f.close();
         } else {
-            Serial.println("[SETUP] /regional.bin bulunamadi!");
+            Serial.println("[SETUP] /regional.bin not found!");
         }
-        // Dünya haritası (512x256, 256KB)
+        // World map (512x256, 256KB)
         if (SD.exists("/world.bin")) {
             File f = SD.open("/world.bin", FILE_READ);
             size_t mapSize = f.size();
-            Serial.printf("[SETUP] World harita: %d bytes\n", mapSize);
-            g_psramMapWorld = (uint16_t*)heap_caps_malloc(mapSize, MALLOC_CAP_SPIRAM);
+            Serial.printf("[SETUP] World map: %d bytes\n", mapSize);
+            g_psramMapWorld = (uint16_t*)heap_caps_malloc(mapSize, 
+                MALLOC_CAP_SPIRAM | MALLOC_CAP_32BIT);
             if (g_psramMapWorld) {
                 f.read((uint8_t*)g_psramMapWorld, mapSize);
-                Serial.println("[SETUP] World harita PSRAM'e yuklendi.");
+                Serial.println("[SETUP] World map loaded to PSRAM.");
             } else {
-                Serial.println("[SETUP] HATA: World PSRAM yetersiz!");
+                Serial.println("[SETUP] ERROR: Insufficient PSRAM for World map!");
             }
             f.close();
         } else {
-            Serial.println("[SETUP] /world.bin bulunamadi!");
+            Serial.println("[SETUP] /world.bin not found!");
         }
-        // SPI çakışmasını önlemek için SD kartı güvenlice kapat
         SD.end(); 
         pinMode(SD_CS, OUTPUT);
         digitalWrite(SD_CS, HIGH);
     } else {
-        Serial.println("[SETUP] SD Card FAILED (harita yok)");
+        Serial.println("[SETUP] SD Card FAILED (no maps)");
     }
     
-    delay(50);
+    Serial.println("[DEBUG] before tft.init()...");
     tft.init();
     tft.setRotation(1);
     tft.setSwapBytes(true);
     tft.fillScreen(TFT_BLACK);
-
-    // Sprite oluştur (160x128 = 40KB RAM)
-    spr.createSprite(160, 128);
+    
+    // Create Sprite (160x128 = 40KB RAM)
+    Serial.println("[DEBUG] Creating sprite...");
+    void* ptr = spr.createSprite(160, 128);
+    if (!ptr) Serial.println("[DEBUG] ERROR: Insufficient RAM for sprite!");
     spr.setSwapBytes(true); 
     
     Serial.println("[SETUP] TFT OK");
     Serial.flush();
 
-    // ─── Renk paleti ───
+    // ─── Color palette ───
     mapSetupColors();
-    Serial.println("[SETUP] Renk paleti OK");
-    Serial.flush();
 
-    // ─── NVS'ten viewport + ses oku ───
-    Serial.println("[SETUP] NVS...");
-    Serial.flush();
+    // ─── Read viewport + sound from NVS ───
     ctrlLoadView();
-    Serial.print("[SETUP] Viewport: lat=");
-    Serial.print(g_view.center_lat);
-    Serial.print(" lon=");
-    Serial.print(g_view.center_lon);
-    Serial.print(" zoom=");
-    Serial.println(g_view.zoom);
-    Serial.println("[SETUP] NVS OK");
-    Serial.flush();
+    Serial.printf("[SETUP] Viewport: lat=%.2f lon=%.2f zoom=%d\n",
+                  g_view.center_lat, g_view.center_lon, g_view.zoom);
 
-    // ─── Joystick kalibrasyon ───
-    Serial.println("[SETUP] Joystick kalibrasyon...");
-    Serial.flush();
-    delay(100);
+    // ─── Joystick calibration ───
+    delay(50);
     g_joyCenterX = analogRead(JOY_X);
     delay(10);
     g_joyCenterY = analogRead(JOY_Y);
-    Serial.print("[SETUP] Joystick OK (X=");
-    Serial.print(g_joyCenterX);
-    Serial.print(" Y=");
-    Serial.print(g_joyCenterY);
-    Serial.println(")");
-    Serial.flush();
 
-    // ─── "Bağlanıyor" ekranı ───
-    Serial.println("[SETUP] Connecting ekrani...");
-    Serial.flush();
-    renderDrawConnecting();
-    Serial.println("[SETUP] Connecting OK");
-    Serial.flush();
+    // ─── Show map IMMEDIATELY if available (no planes), else connecting screen ───
+    if (g_psramMap || g_psramMapWorld) {
+        renderDrawAll();  // Map + grid, no aircraft
+        Serial.println("[SETUP] Map displayed (waiting for aircraft)");
+    } else {
+        renderDrawConnecting();
+    }
 
-    // ─── WiFi ───
-    Serial.println("[SETUP] WiFi baglaniliyor...");
-    Serial.flush();
-    bool wifiOk = netConnectWiFi();
-    Serial.print("[SETUP] WiFi sonuc: ");
-    Serial.println(wifiOk ? "BAGLANDI" : "BASARISIZ");
-    Serial.flush();
+    // ─── WiFi — wait for it (started in background earlier) ───
+    bool wifiOk = netWaitWiFi();
+    Serial.printf("[SETUP] WiFi result: %s\n", wifiOk ? "CONNECTED" : "FAILED");
 
-    // ─── OLED başlat ───
-    Serial.println("[SETUP] OLED baslatiliyor...");
-    Serial.flush();
+    // ─── Init OLED ───
     renderSetup();
-    Serial.println("[SETUP] OLED OK");
-    Serial.flush();
 
-    // ─── İlk poll ───
+    // ─── First poll ───
     if (netIsConnected()) {
-        Serial.println("[SETUP] Ilk OpenSky poll yapiliyor...");
-        Serial.flush();
+        Serial.println("[SETUP] First OpenSky poll starting...");
         if (netFetchAircraft()) {
             s_firstPollDone = true;
-            Serial.println("[SETUP] Ilk poll BASARILI");
+            Serial.println("[SETUP] First poll SUCCESSFUL");
         } else {
-            Serial.println("[SETUP] Ilk poll BASARISIZ");
+            Serial.println("[SETUP] First poll FAILED");
         }
     } else {
-        Serial.println("[SETUP] WiFi yok, poll atlandi");
+        Serial.println("[SETUP] No WiFi, poll skipped");
     }
-    Serial.flush();
 
-    // ─── İlk ekran ───
-    Serial.println("[SETUP] Ilk render...");
-    Serial.flush();
+    // ─── First screen ───
     if (s_firstPollDone) {
-        renderDrawAll();
-    } else {
-        renderDrawOffline();
+        renderDrawAll();  // Map + aircraft
+    } else if (!g_psramMap && !g_psramMapWorld) {
+        renderDrawOffline();  // Offline screen if no map
     }
-    Serial.println("[SETUP] TAMAMLANDI - loop basliyor");
+    Serial.printf("[SETUP] COMPLETE (%.1f s) - loop starting\n", millis() / 1000.0);
     Serial.println("==================================");
 
     s_lastPoll = millis();
     s_lastRender = millis();
 
-    // Çekirdek 0 üzerinde arka plan fetch görevini başlat
+    // Start background fetch task on Core 0
     xTaskCreatePinnedToCore(
         netFetchTask,
         "NetFetchTask",
-        16384, // WiFiClientSecure için büyük yığın belleği (Stack) gerekiyor!
+        16384, // WiFiClientSecure requires large stack!
         NULL,
-        1,    // Düşük öncelik
+        1,    // Low priority
         &g_fetchTaskHandle,
-        0     // Core 0 (Ağ işlemleri)
+        0     // Core 0 (Network operations)
     );
 }
 
 // ══════════════════════════════════════════════════════════════
-//  loop — Ana döngü
+//  loop — Main loop
 //  1. WiFi maintain
-//  2. Joystick + Buton girişleri
-//  3. Render (zamanlı — akıcı joystick için 50ms)
-//  4. OLED güncelle
+//  2. Joystick + Button inputs
+//  3. Render (timed — 50ms for smooth joystick)
+//  4. Update OLED
 // ══════════════════════════════════════════════════════════════
 void loop() {
     uint32_t now = millis();
@@ -279,21 +262,23 @@ void loop() {
     // ─── 1. WiFi maintain ───
     netMaintain();
 
-    // ─── 2. Joystick + Buton girişleri ───
+    // ─── 2. Joystick + Button inputs ───
     ctrlHandleJoystick();
     ctrlHandleButtons();
 
-    // ─── 4. Render (50ms = 20 FPS) ───
-    if (now - s_lastRender > RENDER_INTERVAL_MS) {
-        s_lastRender = now;
-        if (s_firstPollDone) {
-            renderDrawAll();
-        } else {
-            renderDrawOffline();
+    // ─── 3. TFT render (If map is loaded) ───
+    if (now - s_lastRender >= 100) { // 10 FPS limit
+        if (g_psramMap || g_psramMapWorld) {
+            if (s_firstPollDone) {
+                renderDrawAll();
+            } else {
+                renderDrawOffline();
+            }
         }
+        s_lastRender = now;
     }
 
-    // ─── 5. OLED güncelle (her 800ms) — her zaman genel durum ───
+    // ─── 4. OLED update (every 800ms) ───
     static uint32_t lastOLED = 0;
     if (now - lastOLED > 800) {
         lastOLED = now;

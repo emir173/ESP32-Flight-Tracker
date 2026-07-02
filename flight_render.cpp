@@ -1,46 +1,46 @@
 // ============================================================
-//  E-OS FLIGHT TRACKER — UI Render (TFT + OLED)
+//  ESP32 FLIGHT TRACKER V1.1 — UI Render (TFT + OLED)
 //
 //  TFT 160x128:
-//    - Harita arka planı + grid + kıtalar
-//    - Uçak noktaları (heading yönünde ok şeklinde)
-//    - Status bar (FLIGHT TRACKER + bağlantı + uçak sayısı)
-//    - Seçili uçak vurgusu + bilgi kutusu
+//    - Map background + grid + continents
+//    - Aircraft dots (arrow shaped pointing to heading)
+//    - Status bar (FLIGHT TRACKER + connection + aircraft count)
+//    - Selected aircraft highlight + info box
 //
 //  OLED 128x64:
-//    - Toplam uçak sayısı + son güncelleme
-//    - Seçili uçak detayı (callsign, irtifa, hız, heading, ülke)
+//    - Total aircraft count + last update
+//    - Selected aircraft details (callsign, altitude, speed, heading, country)
 // ============================================================
 
 #include "flight_internal.h"
 #include "flight_plane_frames.h"
 
-// ─── Uçak sprite sistemi (Python ile ön-render edildi) ───
-// Döndürme artifact'i YOK — her yön keskin pixel-art.
+// ─── Aircraft sprite system (Pre-rendered via Python) ───
+// NO rotation artifacts — every direction is sharp pixel-art.
 #define PLANE_SIZE   15
 
-// (buildPlaneSprites fonksiyonu silindi çünkü doğrudan header'dan çiziyoruz)
+// (buildPlaneSprites function removed because we draw directly from header)
 
 // ─── Render state ───
 static bool s_oledReady = false;
 static bool s_dashboardDrawn = false;
-// Önceki viewport — değişmediyse haritayı yeniden çizme
+// Previous viewport — if not changed, don't redraw map
 static float s_prevCenterLat = 999;
 static float s_prevCenterLon = 999;
 static int   s_prevZoom = -1;
-static int   s_prevSelected = -2;  // seçili uçak değişimi takip
+static int   s_prevSelected = -2;  // track selected aircraft changes
 static int   s_prevAircraftCount = -1;
 
 // ══════════════════════════════════════════════════════════════
-//  interpolateAircraft — Uçağın mevcut pozisyonunu heading+hız'dan
-//  ekstrapole et. OpenSky verisi 120 sn'de bir gelir, ama biz her
-//  render'da (100ms) uçağın nereye gittiğini hesaplayıp ekranda
-//  kaydırarak "canlı" hareket hissi veririz.
+//  interpolateAircraft — Extrapolate aircraft's current position
+//  from heading+speed. OpenSky data arrives every 120 sec, but we
+//  calculate where the aircraft is heading on every render (100ms)
+//  and slide it on screen to give a "live" movement feel.
 //
-//  Mantık:
-//    delta_t = now - last_update (saniye)
-//    distance = velocity * delta_t (metre)
-//    Dünya yarıçapı 6371000m, 1 derece ~111km
+//  Logic:
+//    delta_t = now - last_update (seconds)
+//    distance = velocity * delta_t (meters)
+//    Earth radius 6371000m, 1 degree ~111km
 //    lat_offset = distance * cos(heading) / 111000
 //    lon_offset = distance * sin(heading) / (111000 * cos(lat))
 //    interp_lat = lat + lat_offset
@@ -48,7 +48,7 @@ static int   s_prevAircraftCount = -1;
 // ══════════════════════════════════════════════════════════════
 static void interpolateAircraft(Aircraft &a) {
     if (a.on_ground || a.velocity < 1.0f) {
-        // Yerde veya çok yavaş — interpolasyon yapma
+        // On ground or very slow — don't interpolate
         a.interp_lat = a.lat;
         a.interp_lon = a.lon;
         return;
@@ -56,22 +56,22 @@ static void interpolateAircraft(Aircraft &a) {
 
     uint32_t now = millis();
     float deltaSec = (now - a.last_update_ms) / 1000.0f;
-    if (deltaSec > 600) deltaSec = 600;  // 10 dk上限 — çok eski veride uçuş kaybolmuş olabilir
+    if (deltaSec > 600) deltaSec = 600;  // 10 min cap — aircraft might be lost if data is too old
 
-    // Dünya üzerinde hareket — metre → derece
-    float distance = a.velocity * deltaSec;  // metre
+    // Movement over earth — meters → degrees
+    float distance = a.velocity * deltaSec;  // meters
     float headingRad = a.heading * PI / 180.0f;
 
-    // Kuzey ekseni: heading 0 = kuzey, 90 = doğu
-    // lat değişimi: cos(heading) * distance
-    // lon değişimi: sin(heading) * distance
-    float latDegPerM = 1.0f / 111000.0f;  // 1 derece enlem ~111km
+    // North axis: heading 0 = north, 90 = east
+    // lat delta: cos(heading) * distance
+    // lon delta: sin(heading) * distance
+    float latDegPerM = 1.0f / 111000.0f;  // 1 degree latitude ~111km
     float lonDegPerM = 1.0f / (111000.0f * cosf(a.lat * PI / 180.0f));
 
     a.interp_lat = a.lat + cosf(headingRad) * distance * latDegPerM;
     a.interp_lon = a.lon + sinf(headingRad) * distance * lonDegPerM;
 
-    // Sınır kontrolü
+    // Boundary check
     if (a.interp_lat > 90) a.interp_lat = 90;
     if (a.interp_lat < -90) a.interp_lat = -90;
     if (a.interp_lon > 180) a.interp_lon -= 360;
@@ -79,7 +79,7 @@ static void interpolateAircraft(Aircraft &a) {
 }
 
 // ══════════════════════════════════════════════════════════════
-//  renderSetup — OLED başlat
+//  renderSetup — Init OLED
 // ══════════════════════════════════════════════════════════════
 void renderSetup() {
     oled.begin();
@@ -87,30 +87,30 @@ void renderSetup() {
 }
 
 // ══════════════════════════════════════════════════════════════
-//  renderDrawStatusBar — Üst durum çubuğu
-//  Sol: ▶ FLIGHT TRACKER  Sağ: uçak sayısı + bağlantı noktası
+//  renderDrawStatusBar — Top status bar
+//  Left: ▶ FLIGHT TRACKER  Right: aircraft count + connection dot
 // ══════════════════════════════════════════════════════════════
 void renderDrawStatusBar() {
     spr.fillRect(0, 0, 160, 12, RGB_FIX(12, 12, 28));
 
-    // Toplam Genişlik: Üçgen (4px) + Boşluk (4px) + "FLIGHT TRACKER" (84px) = 92px
-    // 160 - 92 = 68 -> X başlangıç = 34
+    // Total Width: Triangle (4px) + Space (4px) + "FLIGHT TRACKER" (84px) = 92px
+    // 160 - 92 = 68 -> X start = 34
     
-    // Play üçgeni (Ortalanmış grubun solu)
+    // Play triangle (Left of centered group)
     spr.fillTriangle(34, 3, 34, 9, 38, 6, COL_ACCENT);
     
-    // FLIGHT TRACKER yazısı
+    // FLIGHT TRACKER text
     spr.setTextSize(1);
     spr.setTextColor(COL_WHITE, RGB_FIX(12, 12, 28));
     spr.setCursor(42, 2);
     spr.print("FLIGHT TRACKER");
 
-    // UPDATING (Yenilenme) göstergesi — en sağda
+    // UPDATING indicator — far right
     static uint32_t lastBlink = 0;
     static bool blinkOn = false;
     
     if (g_polling) {
-        // Yenilenirken yanıp sönen kırmızı/turuncu ışık
+        // Blinking red/orange light while updating
         if (millis() - lastBlink > 300) {
             lastBlink = millis();
             blinkOn = !blinkOn;
@@ -121,20 +121,20 @@ void renderDrawStatusBar() {
             spr.fillRect(150, 3, 4, 6, RGB_FIX(50, 0, 0));
         }
     } else {
-        // Yenilenmiyorken uyku rengi (gri/lacivert)
+        // Sleep color (gray/navy) when not updating
         spr.fillRect(150, 3, 4, 6, RGB_FIX(30, 40, 50));
     }
 
-    // Accent alt çizgi
+    // Accent bottom line
     spr.drawFastHLine(0, 12, 160, RGB_FIX(30, 70, 100));
     spr.drawFastHLine(40, 12, 80, COL_ACCENT);
 }
 
 // ══════════════════════════════════════════════════════════════
-//  renderDrawAircraft — Tek uçağı ekranda çiz
-//  Yolcu uçağı silüeti — sivri burun, sweep kanatlar, entegre kuyruk
-//  Renk: jet (yüksek irtifa) → sarı, pervaneli (düşük) → yeşil
-//         yerde → gri, seçili → kırmızı
+//  renderDrawAircraft — Draw a single aircraft on screen
+//  Passenger jet silhouette — pointed nose, swept wings, integrated tail
+//  Color: jet (high alt) → yellow, prop (low alt) → green
+//         grounded → gray, selected → red
 // ══════════════════════════════════════════════════════════════
 void renderDrawAircraft(const Aircraft &a, bool selected) {
     if (!a.on_screen) return;
@@ -143,12 +143,12 @@ void renderDrawAircraft(const Aircraft &a, bool selected) {
     int cy = a.screen_y;
     if (cx < 0 || cx >= SCR_W || cy < 0 || cy >= SCR_H) return;
 
-    // %100 Orijinal FlightRadar24 Logosu (Yüksek Çözünürlüklü ve Kenar Yumuşatmalı)
+    // 100% Original FlightRadar24 Logo (High Res with Anti-Aliasing)
     int angle = (int)round(a.heading);
     while (angle < 0) angle += 360;
     while (angle >= 360) angle -= 360;
     
-    int frameIdx = angle / 5; // 5 derecelik adımlarla 72 kare (frame)
+    int frameIdx = angle / 5; // 72 frames in 5-degree steps
     if (frameIdx >= 72) frameIdx = 0;
 
     int w = 15;
@@ -156,13 +156,13 @@ void renderDrawAircraft(const Aircraft &a, bool selected) {
     int startX = cx - w / 2;
     int startY = cy - h / 2;
 
-    // İrtifaya göre renk seçimi (OpenSky tarzı)
+    // Color selection based on altitude (OpenSky style)
     int colorIdx = 0;
-    float altFt = a.altitude * 3.281f; // metre -> feet
-    if (altFt >= 35000.0f) colorIdx = 3;      // Mor (> 35k ft)
-    else if (altFt >= 25000.0f) colorIdx = 2; // Mavi (25k - 35k ft)
-    else if (altFt >= 15000.0f) colorIdx = 1; // Yeşil (15k - 25k ft)
-    // else 0 (Sarı, < 15k ft)
+    float altFt = a.altitude * 3.281f; // meters -> feet
+    if (altFt >= 35000.0f) colorIdx = 3;      // Purple (> 35k ft)
+    else if (altFt >= 25000.0f) colorIdx = 2; // Blue (25k - 35k ft)
+    else if (altFt >= 15000.0f) colorIdx = 1; // Green (15k - 25k ft)
+    // else 0 (Yellow, < 15k ft)
 
     for (int y = 0; y < h; y++) {
         for (int x = 0; x < w; x++) {
@@ -177,7 +177,7 @@ void renderDrawAircraft(const Aircraft &a, bool selected) {
                 if (alpha == 255) {
                     spr.drawPixel(sx, sy, fgColor);
                 } else {
-                    // Kenar yumuşatma (Anti-Aliasing) için gerçek zamanlı Alpha Blending
+                    // Real-time Alpha Blending for Anti-Aliasing
                     uint16_t bgColor = spr.readPixel(sx, sy);
                     
                     uint8_t r1 = (bgColor >> 11) & 0x1F;
@@ -198,102 +198,87 @@ void renderDrawAircraft(const Aircraft &a, bool selected) {
         }
     }
 
-    // Seçili uçak için halka (kanat uçlarının dışında)
+    // Selection ring (outside wingtips)
     if (selected) {
         spr.drawCircle(cx, cy, 9, COL_SELECTED);
     }
 }
 
 // ══════════════════════════════════════════════════════════════
-//  renderDrawSelectionBox — Seçili uçak için bilgi kutusu
-//  Ekranın altında 3 satır: callsign, irtifa, hız
+//  renderDrawSelectionBox — Info box for selected aircraft
+//  3 lines at bottom of screen: callsign, alt, speed
 // ══════════════════════════════════════════════════════════════
 void renderDrawSelectionBox() {
     if (g_selectedIdx < 0 || g_selectedIdx >= g_aircraftCount) return;
 
     const Aircraft &a = g_aircraft[g_selectedIdx];
 
-    // Alt bilgi kutusu — y=95'ten başla
+    // Bottom info box — starts at y=95
     int boxY = 95;
     int boxH = 33;  // 95-127
 
-    // Arka plan
+    // Background
     spr.fillRect(0, boxY, 160, boxH, RGB_FIX(15, 15, 35));
-    // Üst ayraç
+    // Top separator
     spr.drawFastHLine(0, boxY, 160, COL_ACCENT);
 
     spr.setTextSize(1);
     
-    // Satır 1 (Y=97): Callsign (Sol) | Ülke (Sağ)
+    // Line 1 (Y=97): Callsign (Left) | Country (Right)
     spr.setTextColor(COL_ACCENT, RGB_FIX(15, 15, 35));
     spr.setCursor(4, boxY + 2);
     spr.print(a.callsign[0] ? a.callsign : "UNKNOWN");
     
-    // Ülke adını kırp (maks 12 karakter sığar)
+    // Crop country name (max 12 chars fit)
     char cBuf[13];
     strncpy(cBuf, a.country, 12);
     cBuf[12] = '\0';
-    spr.setTextColor(COL_JET, RGB_FIX(15, 15, 35)); // Uçakla aynı renk
-    spr.setCursor(84, boxY + 2);
+    spr.setTextColor(COL_JET, RGB_FIX(15, 15, 35)); // Same color as plane
+    spr.setCursor(80, boxY + 2);
     spr.print(cBuf);
 
-    // Satır 2 (Y=107): İrtifa (Sol) | Hız (Sağ)
+    // Line 2 (Y=107): Altitude (Left) | Speed (Right)
     spr.setTextColor(COL_WHITE, RGB_FIX(15, 15, 35));
     int altFt = (int)(a.altitude * 3.281f);
     char altBuf[20];
-    snprintf(altBuf, sizeof(altBuf), "ALT: %dft", altFt);
+    snprintf(altBuf, sizeof(altBuf), "ALT:%d", altFt);
     spr.setCursor(4, boxY + 12);
     spr.print(altBuf);
+    spr.setCursor(spr.getCursorX() + 1, boxY + 12);
+    spr.print("ft");
 
     int spdKmh = (int)(a.velocity * 3.6f);
     char spdBuf[20];
     if (a.on_ground) {
-        snprintf(spdBuf, sizeof(spdBuf), "YERDE");
+        snprintf(spdBuf, sizeof(spdBuf), "GROUND");
+        spr.setCursor(80, boxY + 12);
+        spr.print(spdBuf);
     } else {
-        snprintf(spdBuf, sizeof(spdBuf), "SPD: %d kmh", spdKmh);
+        snprintf(spdBuf, sizeof(spdBuf), "SPD:%d", spdKmh);
+        spr.setCursor(80, boxY + 12);
+        spr.print(spdBuf);
+        spr.setCursor(spr.getCursorX() + 2, boxY + 12);
+        spr.print("kmh");
     }
-    spr.setCursor(84, boxY + 12);
-    spr.print(spdBuf);
 
-    // Satır 3 (Y=117): Heading (Sol) | ICAO Kodu (Sağ)
+    // Line 3 (Y=117): Heading (Left) | ICAO Code (Right)
     spr.setTextColor(COL_GRAY, RGB_FIX(15, 15, 35));
     char hdgBuf[20];
-    snprintf(hdgBuf, sizeof(hdgBuf), "HDG: %d", (int)a.heading);
+    snprintf(hdgBuf, sizeof(hdgBuf), "HDG:%d", (int)a.heading);
     spr.setCursor(4, boxY + 22);
     spr.print(hdgBuf);
 
     char icaoBuf[20];
-    snprintf(icaoBuf, sizeof(icaoBuf), "ICAO: %s", a.icao24);
-    spr.setCursor(84, boxY + 22);
+    snprintf(icaoBuf, sizeof(icaoBuf), "ICAO:%s", a.icao24);
+    spr.setCursor(80, boxY + 22);
     spr.print(icaoBuf);
 }
 
 // ══════════════════════════════════════════════════════════════
-//  renderDrawAll — Ana ekran çizimi (optimize + interpolation)
-//  - Uçaklar interpolate edildiği için her render'da çizim yapılır
-//  - Ama harita sadece viewport değişince yeniden çizilir
-//  - Uçaklar haritanın üzerine çizilir (harita cached kabul edilir)
+//  renderDrawAll — Main screen draw (map + aircraft per frame)
+//  Aircraft are interpolated, giving a smooth movement feel
 // ══════════════════════════════════════════════════════════════
 void renderDrawAll() {
-    bool viewportChanged = (s_prevCenterLat != g_view.center_lat ||
-                            s_prevCenterLon != g_view.center_lon ||
-                            s_prevZoom != g_view.zoom);
-
-    // Harita sadece viewport değişince çiz (ağır işlem)
-    // Yalnızca grid viewport değişince güncelleniyordu ama şimdilik her karede arka planı sıfırlıyoruz.
-    if (viewportChanged || !s_dashboardDrawn) {
-        s_prevCenterLat = g_view.center_lat;
-        s_prevCenterLon = g_view.center_lon;
-        s_prevZoom = g_view.zoom;
-        s_dashboardDrawn = true;
-    }
-
-    // ─── Uçakları her render'da çiz (interpolated) ───
-    // Önce eski uçakları sil — haritayı yeniden çizmek yerine
-    // sadece uçakların bulunduğu bölgeyi temizle
-    // Ama harita kompleks olduğu için en güvenli yol: haritayı yeniden çiz
-    // Performance: mapDrawBackground ~50ms, uçuşlar ~5ms
-    // Yani her render ~60ms = 16 FPS — kabul edilebilir
     mapDrawBackground();
     mapDrawGrid();
 
@@ -308,13 +293,11 @@ void renderDrawAll() {
         a.on_screen = (a.screen_x >= 0 && a.screen_x < SCR_W &&
                        a.screen_y >= 0 && a.screen_y < SCR_H);
         
-        // Önce seçili olmayanları çiz
         if (i != g_selectedIdx) {
             renderDrawAircraft(a, false);
         }
     }
 
-    // Seçili uçağı en üstte (en son) çiz
     if (g_selectedIdx >= 0 && g_selectedIdx < g_aircraftCount) {
         renderDrawAircraft(g_aircraft[g_selectedIdx], true);
     }
@@ -329,18 +312,17 @@ void renderDrawAll() {
         xSemaphoreGive(g_aircraftMutex);
     }
 
-    // Ekrana bas!
     spr.pushSprite(0, 0);
 }
 
 // ══════════════════════════════════════════════════════════════
-//  renderDrawConnecting — "Bağlanıyor..." ekranı
+//  renderDrawConnecting — "Connecting..." screen
 // ══════════════════════════════════════════════════════════════
 void renderDrawConnecting() {
     spr.fillSprite(COL_BG);
     spr.setTextSize(1);
     spr.setTextColor(COL_ACCENT, COL_BG);
-    const char* msg = "WiFi Baglaniyor...";
+    const char* msg = "Connecting WiFi...";
     int w = strlen(msg) * 6;
     spr.setCursor((160 - w) / 2, 50);
     spr.print(msg);
@@ -351,7 +333,7 @@ void renderDrawConnecting() {
     spr.setCursor(ssidX > 0 ? ssidX : 0, 66);
     spr.print(WIFI_SSID);
 
-    // Animasyonlu noktalar
+    // Animated dots
     static uint8_t dots = 0;
     dots = (dots + 1) % 4;
     spr.setTextColor(COL_WHITE, COL_BG);
@@ -359,12 +341,12 @@ void renderDrawConnecting() {
     for (int i = 0; i < 3; i++) {
         spr.print(i < dots ? "." : " ");
     }
-    
+
     spr.pushSprite(0, 0);
 }
 
 // ══════════════════════════════════════════════════════════════
-//  renderDrawOffline — Çevrimdışı mod
+//  renderDrawOffline — Offline mode
 // ══════════════════════════════════════════════════════════════
 void renderDrawOffline() {
     spr.fillSprite(COL_BG);
@@ -379,12 +361,12 @@ void renderDrawOffline() {
 
     spr.setTextSize(1);
     spr.setTextColor(COL_GRAY, COL_BG);
-    const char* msg1 = "OpenSky ulasilamiyor";
+    const char* msg1 = "OpenSky unreachable";
     int msg1W = strlen(msg1) * 6;
     spr.setCursor((160 - msg1W) / 2, 50);
     spr.print(msg1);
 
-    const char* msg2 = "Baglanti bekleniyor...";
+    const char* msg2 = "Waiting for connection...";
     int msg2W = strlen(msg2) * 6;
     spr.setCursor((160 - msg2W) / 2, 62);
     spr.print(msg2);
@@ -392,49 +374,43 @@ void renderDrawOffline() {
     if (g_lastUpdate_ms > 0) {
         uint32_t ago = (millis() - g_lastUpdate_ms) / 1000;
         char buf[32];
-        snprintf(buf, sizeof(buf), "Son veri: %lu sn once", (unsigned long)ago);
+        snprintf(buf, sizeof(buf), "Last data: %lu s ago", (unsigned long)ago);
         int bw = strlen(buf) * 6;
         spr.setTextColor(COL_DARK_GRAY, COL_BG);
         spr.setCursor((160 - bw) / 2, 78);
         spr.print(buf);
     } else {
-        const char* nv = "Son veri yok";
+        const char* nv = "No prior data";
         int nvW = strlen(nv) * 6;
         spr.setTextColor(COL_DARK_GRAY, COL_BG);
         spr.setCursor((160 - nvW) / 2, 78);
         spr.print(nv);
     }
 
-    const char* retry = "Otomatik yeniden deneme";
+    const char* retry = "Auto-retrying";
     int retryW = strlen(retry) * 6;
     spr.setTextColor(COL_DARK_GRAY, COL_BG);
     spr.setCursor((160 - retryW) / 2, 105);
     spr.print(retry);
 
-    const char* exitTxt = "D: Cikis";
-    int exitW = strlen(exitTxt) * 6;
-    spr.setTextColor(COL_DARK_GRAY, COL_BG);
-    spr.setCursor((160 - exitW) / 2, 118);
-    spr.print(exitTxt);
-    
     spr.pushSprite(0, 0);
 }
 
 // ══════════════════════════════════════════════════════════════
-//  renderOLEDInfo — artık renderOLEDSummary ile aynı
-//  Uçak seçilse bile OLED genel durum gösterir (TFT'de zaten detay var)
+//  renderOLEDInfo — same as renderOLEDSummary now
+//  OLED shows general state even if aircraft is selected (TFT has details)
 // ══════════════════════════════════════════════════════════════
 void renderOLEDInfo() {
     renderOLEDSummary();
 }
 
 // ══════════════════════════════════════════════════════════════
-//  renderOLEDSummary — OLED'de genel durum (her zaman)
-//  1. Satır: Saat (HH:MM:SS) + bağlantı rozeti
-//  2. Satır: Toplam uçak sayısı
-//  3. Satır: Zoom seviyesi
-//  4. Satır: Merkez koordinat
-//  5. Satır: Son güncelleme süresi
+//  renderOLEDSummary — OLED general status (always on)
+//  Line 1: Time (HH:MM:SS) + connection badge
+//  Line 2: Total aircraft count
+//  Line 3: Zoom level
+//  Line 4: Center coordinates
+//  Line 5: Last update time
 // ══════════════════════════════════════════════════════════════
 void renderOLEDSummary() {
     if (!s_oledReady) return;
@@ -443,37 +419,37 @@ void renderOLEDSummary() {
     oled.clearBuffer();
     oled.setFont(u8g2_font_6x10_tr);
 
-    // Satır 1 — Gerçek saat (NTP) + bağlantı rozeti
+    // Line 1 — Real time (NTP) + connection badge
     char timeBuf[24];
     netGetTime(timeBuf, sizeof(timeBuf));
     oled.drawStr(0, 9, timeBuf);
 
-    // Bağlantı rozeti — sağ üst
+    // Connection badge — top right
     if (netIsConnected()) oled.drawBox(118, 2, 6, 6);
     else                  oled.drawFrame(118, 2, 6, 6);
 
-    // Satır 2 — Toplam uçak
+    // Line 2 — Total aircraft
     char countBuf[24];
     snprintf(countBuf, sizeof(countBuf), "Aircraft: %u", g_aircraftCount);
     oled.drawStr(0, 22, countBuf);
 
-    // Satır 3 — Zoom
+    // Line 3 — Zoom
     char zoomBuf[24];
     snprintf(zoomBuf, sizeof(zoomBuf), "Zoom: %d", g_view.zoom);
     oled.drawStr(0, 35, zoomBuf);
 
-    // Satır 4 — Merkez koordinat
+    // Line 4 — Center coordinate
     char centerBuf[24];
     snprintf(centerBuf, sizeof(centerBuf), "%.2f,%.2f", g_view.center_lat, g_view.center_lon);
     oled.drawStr(0, 48, centerBuf);
 
-    // Satır 5 — Son güncelleme
+    // Line 5 — Last update
     char updBuf[24];
     if (g_lastUpdate_ms > 0) {
         uint32_t ago = (millis() - g_lastUpdate_ms) / 1000;
-        snprintf(updBuf, sizeof(updBuf), "Update: %lu sn", (unsigned long)ago);
+        snprintf(updBuf, sizeof(updBuf), "Update: %lu s", (unsigned long)ago);
     } else {
-        strcpy(updBuf, "Update: yok");
+        strcpy(updBuf, "Update: none");
     }
     oled.drawStr(0, 61, updBuf);
 

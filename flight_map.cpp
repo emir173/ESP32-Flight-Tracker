@@ -1,24 +1,24 @@
-// ============================================================
-//  E-OS FLIGHT TRACKER — Harita Çizimi + Projeksiyon
+﻿// ============================================================
+//  ESP32 FLIGHT TRACKER V1.1 — Map Rendering & Projection
 //
-//  Equirectangular projeksiyon (basit):
+//  Equirectangular projection (simple):
 //    screen_x = (lon - center_lon) * pixelsPerDegree + SCR_W/2
 //    screen_y = SCR_H/2 - (lat - center_lat) * pixelsPerDegree
 //
-//  Zoom seviyesine göre pixelsPerDegree hesaplanır:
-//    zoom 1  = dünya (360° → 160px) → 0.44 px/deg
-//    zoom 5  = Türkiye (40° → 160px) → 4 px/deg
-//    zoom 10 = şehir (4° → 160px) → 40 px/deg
+//  pixelsPerDegree is calculated based on zoom level:
+//    zoom 1  = world (360° → 160px) → 0.44 px/deg
+//    zoom 5  = Turkey (40° → 160px) → 4 px/deg
+//    zoom 10 = city (4° → 160px) → 40 px/deg
 //
-//  Harita: HİBRİT — Regional (Türkiye 2048x1024, YÜKSEK) + World (512x256, DÜŞÜK).
-//  İkisi de SD'den açılışta PSRAM'e yüklenir. Viewport'a göre equirectangular
-//  kırpma + bilinear ölçekleme: Türkiye'de net, dışında düşük çözünürlük dünya.
+//  Map: HYBRID — Regional (Turkey 2048x1024, HIGH RES) + World (512x256, LOW RES).
+//  Both are loaded from SD to PSRAM on boot. We use equirectangular
+//  cropping + bilinear scaling based on viewport: Sharp in Turkey, low res outside.
 // ============================================================
 
 #include "flight_internal.h"
 #include "flight_borders.h"
 
-// ─── Renk paleti değişkenleri (global) ───
+// ─── Color Palette Variables (Global) ───
 uint16_t COL_BG;
 uint16_t COL_OCEAN;
 uint16_t COL_LAND;
@@ -35,62 +35,62 @@ uint16_t COL_SELECTED;
 uint16_t COL_DANGER;
 
 // ══════════════════════════════════════════════════════════════
-//  mapSetupColors — Renk paletini başlat (tft.init() sonrası)
+//  mapSetupColors — Initialize color palette (after tft.init())
 // ══════════════════════════════════════════════════════════════
 void mapSetupColors() {
     COL_BG         = RGB_FIX(8, 8, 20);
-    COL_OCEAN      = RGB_FIX(15, 25, 60);    // Koyu lacivert
-    COL_LAND       = RGB_FIX(40, 60, 35);    // Koyu yeşil-kahve
-    COL_BORDER     = RGB_FIX(60, 80, 50);    // Açık yeşil-kahve
+    COL_OCEAN      = RGB_FIX(15, 25, 60);    // Dark Navy
+    COL_LAND       = RGB_FIX(40, 60, 35);    // Dark Olive Green
+    COL_BORDER     = RGB_FIX(60, 80, 50);    // Light Olive Green
     COL_ACCENT     = RGB_FIX(80, 180, 255);  // Cyan
     COL_WHITE      = RGB_FIX(255, 255, 255);
     COL_GRAY       = RGB_FIX(120, 120, 120);
     COL_DARK_GRAY  = RGB_FIX(50, 50, 50);
     COL_BLACK      = RGB_FIX(0, 0, 0);
-    COL_JET        = RGB_FIX(255, 200, 50);  // Sarı — jet uçağı
-    COL_PROP       = RGB_FIX(50, 255, 80);   // Yeşil — pervaneli
-    COL_GROUND     = RGB_FIX(120, 120, 120); // Gri — yerde
-    COL_SELECTED   = RGB_FIX(255, 50, 50);   // Kırmızı — seçili
+    COL_JET        = RGB_FIX(255, 200, 50);  // Yellow — jet aircraft
+    COL_PROP       = RGB_FIX(50, 255, 80);   // Green — prop aircraft
+    COL_GROUND     = RGB_FIX(120, 120, 120); // Gray — grounded
+    COL_SELECTED   = RGB_FIX(255, 50, 50);   // Red — selected
     COL_DANGER     = RGB_FIX(255, 50, 50);
 }
 
 // ══════════════════════════════════════════════════════════════
-//  pixelsPerDegree — zoom seviyesine göre px/degree
-//  zoom 1: dünya, zoom 10: şehir
+//  pixelsPerDegree — px/degree based on zoom level
+//  zoom 1: world, zoom 10: city
 // ══════════════════════════════════════════════════════════════
 static float pixelsPerDegree() {
     // zoom 1 = 0.44 px/deg (360° → 160px)
-    // her zoom +1 → 2x zoom
+    // each zoom +1 → 2x zoom
     // zoom N = 0.44 * 2^(N-1)
     return 0.44f * powf(2.0f, g_view.zoom - 1);
 }
 
 // ══════════════════════════════════════════════════════════════
-//  latLonToScreen — enlem/boylam → ekran pikseli
-//  Equirectangular projeksiyon
+//  latLonToScreen — lat/lon → screen pixel
+//  Equirectangular projection
 // ══════════════════════════════════════════════════════════════
 void latLonToScreen(float lat, float lon, int &sx, int &sy) {
     float ppd = pixelsPerDegree();
-    // Boylam → X (sol→sağ, batı→doğu)
+    // Longitude → X (left→right, west→east)
     sx = (int)((lon - g_view.center_lon) * ppd + SCR_W / 2.0f);
-    // Enlem → Y (yukarı=eksi, aşağı=artı) — TFT'de Y aşağı büyür
+    // Latitude → Y (up=negative, down=positive) — TFT Y grows downwards
     sy = (int)(SCR_H / 2.0f - (lat - g_view.center_lat) * ppd);
 }
 
 // ══════════════════════════════════════════════════════════════
-//  screenToLatLon — ekran pikseli → enlem/boylam (ters projeksiyon)
+//  screenToLatLon — screen pixel → lat/lon (inverse projection)
 // ══════════════════════════════════════════════════════════════
 bool screenToLatLon(int sx, int sy, float &lat, float &lon) {
     float ppd = pixelsPerDegree();
     lon = g_view.center_lon + (sx - SCR_W / 2.0f) / ppd;
     lat = g_view.center_lat - (sy - SCR_H / 2.0f) / ppd;
-    // Geçerlilik kontrol
+    // Validity check
     if (lat < -90 || lat > 90 || lon < -180 || lon > 180) return false;
     return true;
 }
 
 // ══════════════════════════════════════════════════════════════
-//  mapGetViewBounds — mevcut viewport'un enlem/boylam sınırları
+//  mapGetViewBounds — lat/lon boundaries of current viewport
 // ══════════════════════════════════════════════════════════════
 void mapGetViewBounds(float &latMin, float &latMax, float &lonMin, float &lonMax) {
     float ppd = pixelsPerDegree();
@@ -103,10 +103,10 @@ void mapGetViewBounds(float &latMin, float &latMax, float &lonMin, float &lonMax
 }
 
 // ══════════════════════════════════════════════════════════════
-//  drawPolygon — enlem/boylam noktalarından polygon çiz
-//  Basit kıta çizimi için — polygon fill değil, outline only
-//  pts: {lat1,lon1, lat2,lon2, ...} float dizisi
-//  n: nokta sayısı
+//  drawPolygon — draw a polygon from lat/lon points
+//  For simple continent drawing — outline only, no fill
+//  pts: {lat1,lon1, lat2,lon2, ...} float array
+//  n: number of points
 // ══════════════════════════════════════════════════════════════
 static void drawPolygon(const float *pts, int n, uint16_t color) {
     if (n <= 0) return;
@@ -126,7 +126,7 @@ static void drawPolygon(const float *pts, int n, uint16_t color) {
         latLonToScreen(lat, lon, x, y);
         
         if (penDown) {
-            // Sadece ekranda görünen veya yakın çizgileri çiz
+            // Only draw lines that are visible on or near screen
             if ((x >= -50 && x <= SCR_W + 50 && y >= -50 && y <= SCR_H + 50) ||
                 (prevX >= -50 && prevX <= SCR_W + 50 && prevY >= -50 && prevY <= SCR_H + 50)) {
                 spr.drawLine(prevX, prevY, x, y, color);
@@ -139,16 +139,14 @@ static void drawPolygon(const float *pts, int n, uint16_t color) {
 }
 
 // ══════════════════════════════════════════════════════════════
-
-// ══════════════════════════════════════════════════════════════
-//  mapDrawBackground — HİBRİT PSRAM Harita Sistemi
+//  mapDrawBackground — HYBRID PSRAM Map System
 //
-//  Regional: 2048x1024, lat 25..55, lon 10..60 (Türkiye + çevresi, YÜKSEK)
-//  World:    512x256,  lat -90..90, lon -180..180 (tüm dünya, DÜŞÜK)
+//  Regional: 2048x1024, lat 25..55, lon 10..60 (Turkey + region, HIGH RES)
+//  World:    512x256,  lat -90..90, lon -180..180 (Entire world, LOW RES)
 //
-//  Ekran pikseli regional bölgedeyse regional'dan, dışındaysa
-//  world'den bilinear interpolation ile okunur. İkisi de PSRAM'de.
-//  SD kart çizim sırasında DOKUNULMAZ (setup'ta yüklendi, SD.end()).
+//  If screen pixel falls in regional bounds, read from regional map,
+//  otherwise read from world map with bilinear interpolation. Both in PSRAM.
+//  SD Card is UNTOUCHED during rendering (loaded at setup, SD.end()).
 // ══════════════════════════════════════════════════════════════
 void mapDrawBackground() {
     #define REG_W 2560
@@ -207,16 +205,13 @@ void mapDrawBackground() {
             if (lon < -180) lon += 360;
             if (lon > 180) lon -= 360;
 
-            // Regional bölgede mi? (Türkiye + çevresi, yüksek çözünürlük)
             if (g_psramMap &&
                 lat >= REG_LAT_MIN && lat <= REG_LAT_MAX &&
                 lon >= REG_LON_MIN && lon <= REG_LON_MAX) {
-                // lat 55->y0, 25->y1023 ; lon 10->x0, 60->x2047
                 float fX = ((lon - REG_LON_MIN) / (REG_LON_MAX - REG_LON_MIN) * REG_W) - 0.5f;
                 float fY = ((REG_LAT_MAX - lat) / (REG_LAT_MAX - REG_LAT_MIN) * REG_H) - 0.5f;
                 rowBuf[sx] = interpolate(g_psramMap, REG_W, REG_H, fX, fY);
             } else if (g_psramMapWorld) {
-                // Dünya düşük çözünürlük: lat 90->y0, -90->y255 ; lon -180->x0, 180->x511
                 float fX = ((lon + 180.0f) / 360.0f * WLD_W) - 0.5f;
                 float fY = ((90.0f - lat) / 180.0f * WLD_H) - 0.5f;
                 rowBuf[sx] = interpolate(g_psramMapWorld, WLD_W, WLD_H, fX, fY);
@@ -227,12 +222,9 @@ void mapDrawBackground() {
 
         spr.pushImage(0, sy, SCR_W, 1, rowBuf);
 
-        // PSRAM'den yogun okuma sirasinda WDT crash'ini onle
         if ((sy & 31) == 0) yield();
     }
 }
-
-
 
 struct City {
     float lat;
@@ -258,7 +250,7 @@ static const int NUM_CITIES = (int)(sizeof(CITIES) / sizeof(CITIES[0]));
 
 void mapDrawGrid() {
     if (g_view.zoom >= 3) {
-        uint16_t borderColor = RGB_FIX(150, 150, 150); // Şeffaf gri (Eski haline benzer ama göz yormaz)
+        uint16_t borderColor = RGB_FIX(150, 150, 150); // Transparent gray (doesn't hurt eyes)
         int n_am = sizeof(AM_POLYGON)/sizeof(AM_POLYGON[0])/2; drawPolygon(AM_POLYGON, n_am, borderColor);
         int n_bg = sizeof(BG_POLYGON)/sizeof(BG_POLYGON[0])/2; drawPolygon(BG_POLYGON, n_bg, borderColor);
         int n_cy = sizeof(CY_POLYGON)/sizeof(CY_POLYGON[0])/2; drawPolygon(CY_POLYGON, n_cy, borderColor);
@@ -273,13 +265,13 @@ void mapDrawGrid() {
     if (g_view.zoom >= 4) {
         spr.setTextColor(COL_WHITE);
         spr.setTextSize(1);
-        spr.setTextWrap(false, false); // Ekranın sağına taşan yazılar sola atlamasın
+        spr.setTextWrap(false, false); // Prevent right-edge overflowing text from wrapping to left
         for (int i = 0; i < NUM_CITIES; i++) {
             int cx, cy;
             latLonToScreen(CITIES[i].lat, CITIES[i].lon, cx, cy);
             if (cx >= 0 && cx < SCR_W && cy >= 0 && cy < SCR_H) {
-                spr.fillCircle(cx, cy, 2, COL_BLACK); // Siyah iç
-                spr.drawCircle(cx, cy, 2, COL_WHITE); // Beyaz dış çerçeve
+                spr.fillCircle(cx, cy, 2, COL_BLACK); // Black inner
+                spr.drawCircle(cx, cy, 2, COL_WHITE); // White outline
                 spr.setCursor(cx + 4, cy - 3);
                 spr.print(CITIES[i].name);
             }

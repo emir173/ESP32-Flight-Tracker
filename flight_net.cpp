@@ -1,19 +1,18 @@
 // ============================================================
-//  E-OS FLIGHT TRACKER — Ağ İstemcisi (WiFi + OpenSky HTTPS)
+//  ESP32 FLIGHT TRACKER V1.1 — Network Client (WiFi + OpenSky HTTPS)
 //
-//  Sorumluluk:
-//    - WiFi'ya bağlan / yeniden bağlan
-//    - OpenSky Network API'sine HTTPS isteği at
-//    - JSON'ı parse edip g_aircraft[] dizisini doldur
+//  Responsibilities:
+//    - Connect / Reconnect to WiFi
+//    - Send HTTPS request to OpenSky Network API
+//    - Parse JSON and populate g_aircraft[] array
 //
 //  OpenSky API:
 //    GET https://opensky-network.org/api/states/all?lamin=..&lomin=..&lamax=..&lomax=..
-//    Yanıt: {"time":..., "states":[[icao,callsign,country,...,lon,lat,...], ...]}
+//    Response: {"time":..., "states":[[icao,callsign,country,...,lon,lat,...], ...]}
 //
-//  HTTPS gerektirdiği için WiFiClientSecure kullanıyoruz.
-//  SSL sertifika doğrulamasını devre dışı bırakıyoruz (setInsecure)
-//  — cihazın RTC'si olmadığı için sertifika tarihi kontrol edilemiyor.
-//  Veri hassasiyeti olmadığı için bu acceptable.
+//  We use WiFiClientSecure for HTTPS.
+//  SSL certificate validation is disabled (setInsecure)
+//  — acceptable since the device has no RTC to verify dates and data is public.
 // ============================================================
 
 #include <WiFi.h>
@@ -23,78 +22,152 @@
 #include <time.h>
 #include "flight_internal.h"
 
-static bool s_wifiConnected = false;
+// volatile: WiFi event callback runs in a different task, shared with main thread
+static volatile bool s_wifiConnected = false;
+static volatile bool s_wifiEventDisc = false;      // disconnect flag (from callback)
+static volatile bool s_wifiEventConnected = false; // connect flag (from callback)
+static bool s_ntpRequested = false;
 static bool s_ntpSynced = false;
 static uint32_t s_lastReconnectAttempt = 0;
 
-// ─── Statik PSRAM buffer'ları — bir kez allocate, tekrar kullan ───
-// Her poll'da malloc/free yapmak heap fragmentation'a → crash'e yol açar
-static char *s_netBuf = nullptr;     // 500KB HTTP yanıt buffer'ı
-static char *s_cleanBuf = nullptr;   // 500KB chunked temizlik buffer'ı
+// ─── Static PSRAM buffers — allocate once, reuse ───
+// Doing malloc/free on every poll causes heap fragmentation → crashes
+static char *s_netBuf = nullptr;     // 500KB HTTP response buffer
 static bool s_buffersAllocated = false;
+// s_cleanBuf REMOVED — chunked encoding bypassed via HTTP/1.0
 
 static bool ensureBuffers() {
     if (s_buffersAllocated) return true;
-    s_netBuf = (char*)heap_caps_malloc(500000, MALLOC_CAP_SPIRAM);
-    s_cleanBuf = (char*)heap_caps_malloc(500000, MALLOC_CAP_SPIRAM);
-    if (!s_netBuf || !s_cleanBuf) {
-        Serial.println("[NET] PSRAM buffer allocation BASARISIZ!");
+    // 32-bit aligned: memcpy uses word-aligned optimization
+    s_netBuf = (char*)heap_caps_malloc(500000, MALLOC_CAP_SPIRAM | MALLOC_CAP_32BIT);
+    if (!s_netBuf) {
+        Serial.println("[NET] PSRAM buffer allocation FAILED!");
         return false;
     }
     s_buffersAllocated = true;
-    Serial.println("[NET] PSRAM buffer'lar allocate edildi (500KB x2)");
+    Serial.println("[NET] PSRAM buffer allocated (500KB)");
     return true;
 }
 
-// WiFi olay callback — bağlantı kesilince otomatik yeniden bağlantı işaretler
+// WiFi event callback — MUST BE AS SHORT AS POSSIBLE! Just set flag, return immediately.
+// If triggered during SD SPI read, long processing could corrupt SPI FIFO.
 static void wifiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
     switch (event) {
         case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
-            s_wifiConnected = false;
+            s_wifiEventDisc = true;
             break;
         case ARDUINO_EVENT_WIFI_STA_GOT_IP:
-            s_wifiConnected = true;
+            s_wifiEventConnected = true;
             break;
         default:
             break;
     }
 }
 
-// ══════════════════════════════════════════════════════════════
-//  netConnectWiFi — WiFi'ya bağlan (blocking, timeout'lu)
-// ══════════════════════════════════════════════════════════════
-bool netConnectWiFi() {
-    if (s_wifiConnected && WiFi.status() == WL_CONNECTED) return true;
+// Start NTP non-blocking — configTime syncs in background
+void netBeginNTP() {
+    if (s_ntpRequested) return;
+    configTime(NTP_TZ_OFFSET * 3600, NTP_TZ_DST * 3600, NTP_SERVER1, NTP_SERVER2);
+    s_ntpRequested = true;
+    Serial.println("[NET] NTP sync started (background)");
+}
 
+// Process event flags — called in loop or during wait
+static void netProcessWifiFlags() {
+    if (s_wifiEventConnected) {
+        s_wifiEventConnected = false;
+        s_wifiConnected = true;
+    }
+    if (s_wifiEventDisc) {
+        s_wifiEventDisc = false;
+        s_wifiConnected = false;
+    }
+}
+
+// ══════════════════════════════════════════════════════════════
+//  netBeginWiFi — Start WiFi (non-blocking, returns immediately)
+//  Connects in background during SD card loading
+// ══════════════════════════════════════════════════════════════
+void netBeginWiFi() {
+    if (s_wifiConnected && WiFi.status() == WL_CONNECTED) return;
+
+    WiFi.persistent(false);
+    WiFi.setSleep(WIFI_PS_NONE);
+    WiFi.setTxPower(WIFI_POWER_19_5dBm);
+    WiFi.disconnect(true, true);
+    delay(50);
+    WiFi.setScanMethod(WIFI_FAST_SCAN);
+    WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+    WiFi.setHostname("eos-flight");
     WiFi.mode(WIFI_STA);
     WiFi.onEvent(wifiEvent);
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    Serial.println("[NET] WiFi.begin() (background)");
+}
 
+// ══════════════════════════════════════════════════════════════
+//  netWaitWiFi — Wait until WiFi connects (blocking, with timeout)
+//  Polls event flags — callback is thread-safe
+// ══════════════════════════════════════════════════════════════
+bool netWaitWiFi() {
+    if (s_wifiConnected && WiFi.status() == WL_CONNECTED) return true;
+
+    uint32_t t0 = millis();
     uint32_t startMs = millis();
     while (WiFi.status() != WL_CONNECTED) {
+        // Check event flags (from callback)
+        netProcessWifiFlags();
+        if (s_wifiConnected) {
+            Serial.print("[NET] WiFi connected. IP: ");
+            Serial.print(WiFi.localIP());
+            Serial.print(" | Ch: ");
+            Serial.print(WiFi.channel());
+            Serial.print(" | RSSI: ");
+            Serial.print(WiFi.RSSI());
+            Serial.print(" dBm | Wait: ");
+            Serial.print((millis() - t0) / 1000.0, 2);
+            Serial.println(" s");
+            // Start NTP non-blocking — configTime ~200ms won't block much
+            netBeginNTP();
+            return true;
+        }
         if (millis() - startMs > WIFI_TIMEOUT_MS) {
             s_wifiConnected = false;
+            Serial.print("[NET] TIMEOUT! ");
+            Serial.print((millis() - startMs) / 1000.0, 2);
+            Serial.println(" s");
             return false;
         }
-        delay(100);
+        delay(50);
     }
     s_wifiConnected = true;
-    Serial.print("[NET] WiFi baglandi. IP: ");
-    Serial.println(WiFi.localIP());
-
-    // NTP ile saat senkronize et
-    configTime(NTP_TZ_OFFSET * 3600, NTP_TZ_DST * 3600, NTP_SERVER1, NTP_SERVER2);
-    Serial.println("[NET] NTP senkronizasyon basladi...");
+    Serial.print("[NET] WiFi connected. IP: ");
+    Serial.print(WiFi.localIP());
+    Serial.print(" | RSSI: ");
+    Serial.print(WiFi.RSSI());
+    Serial.print(" dBm | Wait: ");
+    Serial.print((millis() - t0) / 1000.0, 2);
+    Serial.println(" s");
+    netBeginNTP();
     return true;
 }
 
 // ══════════════════════════════════════════════════════════════
-//  netGetTime — Gerçek saati "HH:MM:SS" formatında döndür
-//  NTP senkronize değilse "00:00:00" döner
+//  netConnectWiFi — Connect to WiFi (blocking, legacy wrapper)
+//  = netBeginWiFi() + netWaitWiFi()
+// ══════════════════════════════════════════════════════════════
+bool netConnectWiFi() {
+    netBeginWiFi();
+    return netWaitWiFi();
+}
+
+// ══════════════════════════════════════════════════════════════
+//  netGetTime — Return real time in "HH:MM:SS" format
+//  Returns "00:00:00" if NTP is not synced
 // ══════════════════════════════════════════════════════════════
 void netGetTime(char *buf, int len) {
     time_t now = time(nullptr);
-    if (now < 1700000000) {  // 2023'ten önce = senkronize değil
+    if (now < 1700000000) {  // Before 2023 = not synced
         s_ntpSynced = false;
         snprintf(buf, len, "--:--:--");
         return;
@@ -113,59 +186,63 @@ bool netIsConnected() {
 }
 
 // ══════════════════════════════════════════════════════════════
-//  netMaintain — loop'ta çağrılır, bağlantı kopmuşsa yeniden dene
+//  netMaintain — Called in loop, retry if connection dropped
+//  Also processes event flags
 // ══════════════════════════════════════════════════════════════
 void netMaintain() {
-    if (s_wifiConnected && WiFi.status() == WL_CONNECTED) return;
+    // Process event flags (from callback)
+    netProcessWifiFlags();
+
+    if (WiFi.status() == WL_CONNECTED) {
+        if (!s_wifiConnected) s_wifiConnected = true;
+        return;
+    }
+    s_wifiConnected = false;
+    
     uint32_t now = millis();
     if (now - s_lastReconnectAttempt < WIFI_RETRY_MS) return;
     s_lastReconnectAttempt = now;
-    s_wifiConnected = false;
+    
     WiFi.disconnect(true, false);
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-    uint32_t start = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - start < 3000) {
-        delay(50);
-    }
-    if (WiFi.status() == WL_CONNECTED) s_wifiConnected = true;
 }
 
 // ══════════════════════════════════════════════════════════════
-//  netFetchAircraft — OpenSky'den uçakları çek + parse
+//  netFetchAircraft — Fetch + parse aircraft from OpenSky
 //
-//  Akış:
-//    1. Mevcut viewport'tan bbox hesapla (görünen bölge + margin)
-//    2. HTTPS GET isteği at: /api/states/all?lamin=..&lomin=..&lamax=..&lomax=..
-//    3. JSON'ı parse et — states dizisindeki her uçağı Aircraft'e çevir
-//    4. g_aircraft[] dizisini doldur, g_aircraftCount güncelle
+//  Flow:
+//    1. Calculate bbox from current viewport (visible region + margin)
+//    2. Send HTTPS GET request: /api/states/all?lamin=..&lomin=..&lamax=..&lomax=..
+//    3. Parse JSON — convert each aircraft in states array to Aircraft struct
+//    4. Populate g_aircraft[] array, update g_aircraftCount
 //
-//  Return: true = başarılı, false = hata
+//  Return: true = success, false = error
 // ══════════════════════════════════════════════════════════════
 bool netFetchAircraft() {
     if (!netIsConnected()) {
-        Serial.println("[NET] WiFi yok, fetch atlandi");
+        Serial.println("[NET] No WiFi, fetch skipped");
         return false;
     }
 
-    // ─── 1. Bbox — SABIT Türkiye bölgesi (viewport'tan bağımsız) ───
-    // Kullanıcı zoom/pan yapsa da aynı veriyi çeker — tutarlı uçak sayısı
+    // ─── 1. Bbox — FIXED Turkey region (independent of viewport) ───
+    // Even if user zooms/pans, fetches same data — consistent aircraft count
     float latMin = DATA_BBOX_LAT_MIN;
     float latMax = DATA_BBOX_LAT_MAX;
     float lonMin = DATA_BBOX_LON_MIN;
     float lonMax = DATA_BBOX_LON_MAX;
 
-    // URL oluştur — bbox parametreleri
+    // Build URL — bbox parameters
     char path[256];
     snprintf(path, sizeof(path),
              "%s?lamin=%.4f&lomin=%.4f&lamax=%.4f&lomax=%.4f",
              OPENSKY_PATH, latMin, lonMin, latMax, lonMax);
 
-    Serial.print("[NET] OpenSky istek: ");
+    Serial.print("[NET] OpenSky request: ");
     Serial.println(path);
 
     // ─── 2. HTTPS GET — WiFiClientSecure ───
     WiFiClientSecure client;
-    client.setInsecure();  // Sertifika doğrulaması kapalı (RTC yok)
+    client.setInsecure();  // Cert validation off (no RTC)
     client.setTimeout(15000);
 
     HTTPClient http;
@@ -173,71 +250,89 @@ bool netFetchAircraft() {
     http.setConnectTimeout(10000);
 
     if (!http.begin(client, OPENSKY_HOST, OPENSKY_PORT, path)) {
-        Serial.println("[NET] http.begin BASARISIZ");
+        Serial.println("[NET] http.begin FAILED");
         return false;
     }
 
-    // Basic Auth (varsa — OpenSky hesabı olanlar için)
+    // USE HTTP/1.0 — NO chunked encoding, Content-Length ALWAYS known!
+    // This removes the need for the 60-line chunked cleaner code.
+    http.useHTTP10(true);
+
+    // Basic Auth (if provided — for OpenSky accounts)
     if (strlen(OPENSKY_USER) > 0) {
         http.setAuthorization(OPENSKY_USER, OPENSKY_PASS);
     }
 
     int code = http.GET();
-    Serial.print("[NET] HTTP kod: ");
+    Serial.print("[NET] HTTP code: ");
     Serial.println(code);
 
     if (code == 429) {
-        Serial.println("[NET] 429 - Rate limit! 5 dakika bekleniyor...");
+        Serial.println("[NET] 429 - Rate limit! Waiting 5 minutes...");
         http.end();
-        // 5 dakika bekle — limit sıfırlansın
         delay(300000);
         return false;
     }
 
     if (code != HTTP_CODE_OK) {
-        Serial.print("[NET] HTTP hata: ");
+        Serial.print("[NET] HTTP error: ");
         Serial.println(http.errorToString(code));
         http.end();
         return false;
     }
 
-    // ─── 3. Yanıtı PSRAM'de buffer'a çek (stream'den parça parça) ───
-    // 166KB yanıt — internal RAM'e sığmaz, PSRAM (8MB) kullan.
-    // Statik buffer kullan — her poll'da malloc/free yapma (fragmentation → crash)
+    // ─── 3. Fetch response into PSRAM buffer ───
     if (!ensureBuffers()) {
-        Serial.println("[NET] Buffer yok, poll atlandi");
+        Serial.println("[NET] No buffer, poll skipped");
         http.end();
         return false;
     }
-    Serial.println("[NET] PSRAM buffer'a yukleniyor...");
 
-    // Statik buffer'ı kullan
+    // With HTTP/1.0 Content-Length is ALWAYS known (no chunked)
+    int contentLen = http.getSize();
+    Serial.print("[NET] Content-Length: ");
+    Serial.print(contentLen);
+    Serial.println(" bytes");
+
     size_t bufSize = 500000;
     char *buf = s_netBuf;
 
-    // Stream'den parça parça oku
+    // Stream reading — via Content-Length OR idle timeout
+    // (HTTP/1.0 sometimes omits Content-Length, so idle timeout is needed)
     WiFiClient *stream = http.getStreamPtr();
     size_t totalRead = 0;
-    uint8_t tmp[2048];
-    uint32_t timeout = millis() + 10000;  // 10 sn timeout
-    while (http.connected() && totalRead < bufSize - 1 && millis() < timeout) {
+    uint32_t totalTimeout = millis() + 10000;
+    uint32_t lastDataMs = millis();
+    uint32_t idleTimeout = 300;  // 300ms no data = transfer complete
+    while (totalRead < bufSize - 1 && millis() < totalTimeout) {
+        // If Content-Length is known, exit upon full read
+        if (contentLen > 0 && totalRead >= (size_t)contentLen) break;
+
         size_t avail = stream->available();
         if (avail == 0) {
+            // Data arrived but stopped → check idle timeout
+            if (totalRead > 0 && millis() - lastDataMs > idleTimeout) {
+                break;  // 300ms no new data → done
+            }
             delay(1);
             continue;
         }
-        size_t toRead = (avail < sizeof(tmp)) ? avail : sizeof(tmp);
-        if (totalRead + toRead > bufSize - 1) toRead = bufSize - 1 - totalRead;
+        lastDataMs = millis();
+        size_t toRead = avail;
+        if (toRead > bufSize - 1 - totalRead) toRead = bufSize - 1 - totalRead;
+        if (contentLen > 0 && totalRead + toRead > (size_t)contentLen) {
+            toRead = contentLen - totalRead;
+        }
         size_t bytesRead = stream->readBytes((uint8_t*)(buf + totalRead), toRead);
         totalRead += bytesRead;
         if (bytesRead == 0) break;
     }
-    buf[totalRead] = '\0';  // Null-terminate — kritik!
+    buf[totalRead] = '\0';
     http.end();
 
-    Serial.print("[NET] Toplam okunan: ");
+    Serial.print("[NET] Total read: ");
     Serial.print(totalRead);
-    Serial.print(" byte, buf[0..40]: ");
+    Serial.print(" bytes, buf[0..40]: ");
     if (totalRead > 40) {
         char dbg[41];
         memcpy(dbg, buf, 40);
@@ -247,114 +342,55 @@ bool netFetchAircraft() {
         Serial.println(buf);
     }
 
-    // ─── Chunked encoding temizliği ───
-    // Eğer buffer chunked ise başında "e68\r\n" gibi hex boyut + CRLF vardır.
-    // HTTP/1.1 chunked: <hex size>\r\n<data>\r\n<hex size>\r\n<data>\r\n...0\r\n\r\n
-    // Chunk header'larını ve CRLF'leri temizle, sadece data'yı birleştir.
-    if (totalRead > 0 && (buf[0] == '\n' || buf[0] == '\r' ||
-        (buf[0] >= '0' && buf[0] <= '9') || (buf[0] >= 'a' && buf[0] <= 'f'))) {
-        // Chunked olabilir — ilk satır hex boyut mu kontrol et
-        char *firstCRLF = strstr(buf, "\r\n");
-        if (firstCRLF) {
-            *firstCRLF = '\0';
-            bool isHex = true;
-            for (char *p = buf; *p; p++) {
-                if (!((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') || (*p >= 'A' && *p <= 'F'))) {
-                    isHex = false;
-                    break;
-                }
-            }
-            *firstCRLF = '\r';  // geri al
+    // ─── Chunked cleaner CODE REMOVED! ───
+    // With HTTP/1.0 there is no chunked encoding, JSON arrives directly.
 
-            if (isHex) {
-                // Chunked! Temizle — statik buffer kullan
-                Serial.println("[NET] Chunked encoding tespit edildi, temizleniyor...");
-                char *cleanBuf = s_cleanBuf;
-                if (cleanBuf) {
-                    size_t cleanLen = 0;
-                    char *src = buf;
-                    while (*src && cleanLen < totalRead - 1) {
-                        // Hex boyut satırını oku
-                        char *crlf = strstr(src, "\r\n");
-                        if (!crlf) break;
-                        *crlf = '\0';
-                        long chunkSize = strtol(src, nullptr, 16);
-                        *crlf = '\r';
-                        if (chunkSize == 0) break;  // Son chunk
-                        src = crlf + 2;  // CRLF sonrası data başı
-                        // Data'yı kopyala
-                        if (cleanLen + chunkSize > totalRead - 1) chunkSize = totalRead - 1 - cleanLen;
-                        memcpy(cleanBuf + cleanLen, src, chunkSize);
-                        cleanLen += chunkSize;
-                        src += chunkSize;
-                        // Data sonrası CRLF'yi atla
-                        if (*src == '\r' && *(src + 1) == '\n') src += 2;
-                    }
-                    cleanBuf[cleanLen] = '\0';
-                    // Temiz veriyi buf'a geri kopyala
-                    memcpy(buf, cleanBuf, cleanLen + 1);
-                    totalRead = cleanLen;
-                    // cleanBuf statik — free etme
-                    Serial.print("[NET] Chunked temizlendi, yeni boyut: ");
-                    Serial.print(totalRead);
-                    Serial.print(" byte, basi: ");
-                    if (totalRead > 40) {
-                        char dbg[41];
-                        memcpy(dbg, buf, 40);
-                        dbg[40] = '\0';
-                        Serial.println(dbg);
-                    }
-                }
-            }
-        }
-    }
-
-    // ─── 4. Manuel JSON parser — ArduinoJson yok, çok daha az RAM ───
-    // OpenSky formatı: {"time":...,"states":[["icao","callsign","country",...,lon,lat,...],...]}
-    // Her uçağın states[i] array'ini manuel olarak split edip parse ederiz.
-    // JsonDocument'in internal RAM kullanımını bypass eder.
-    Serial.println("[NET] Manuel parser basliyor...");
+    // ─── 4. Manual JSON parser — No ArduinoJson, much less RAM ───
+    // OpenSky format: {"time":...,"states":[["icao","callsign","country",...,lon,lat,...],...]}
+    // We manually split and parse each states[i] array for each aircraft.
+    // Bypasses JsonDocument's internal RAM usage entirely.
+    Serial.println("[NET] Manual parser starting...");
 
     static Aircraft s_tempAircraft[MAX_AIRCRAFT];
     int count = 0;
 
-    // "states":[ kısmını bul
+    // Find "states":[ section
     char *statesStart = strstr(buf, "\"states\":[");
     if (!statesStart) {
-        Serial.println("[NET] 'states' dizisi bulunamadi");
-        // buf statik — free etme
+        Serial.println("[NET] 'states' array not found");
+        // buf is static — do not free
         return false;
     }
-    statesStart += 10;  // "states":[ sonrası
+    statesStart += 10;  // After "states":[
 
-    // Her [[...] array'ini sırayla işle
+    // Process each [[...] array sequentially
     char *p = statesStart;
     while (*p && count < MAX_AIRCRAFT) {
-        // Sıradaki [ ara — yeni uçağın başı
+        // Search for next [ — start of new aircraft
         while (*p && *p != '[') p++;
         if (*p != '[') break;
-        p++;  // [ sonrası
+        p++;  // After [
 
-        // Tüm array'i kopyala (geçici buffer'a)
+        // Copy entire array (to temp buffer)
         char *arrayEnd = strchr(p, ']');
         if (!arrayEnd) break;
         int arrayLen = arrayEnd - p;
-        if (arrayLen > 511) arrayLen = 511;  // güvenlik
+        if (arrayLen > 511) arrayLen = 511;  // safety cap
 
         char arrBuf[512];
         strncpy(arrBuf, p, arrayLen);
         arrBuf[arrayLen] = '\0';
         
-        p = arrayEnd + 1; // Sonraki uçağa geç
+        p = arrayEnd + 1; // Move to next aircraft
 
-        // Array'i parse et — virgülle ayrılmış değerler
+        // Parse array — comma separated values
         // [0] icao24, [1] callsign, [2] country, [5] lon, [6] lat, [7] alt, [8] ground, [9] vel, [10] track
-        // Manuel parse: virgülle split, null değerleri atla
+        // Manual parse: split by comma, skip null values
         char *tokStart = arrBuf;
         int fieldIdx = 0;
         Aircraft &a = s_tempAircraft[count];
 
-        // Tüm string değerleri boş başlat
+        // Init all string values empty
         a.icao24[0] = '\0';
         a.callsign[0] = '\0';
         a.country[0] = '\0';
@@ -363,13 +399,13 @@ bool netFetchAircraft() {
 
         bool skip = false;
         while (tokStart && *tokStart && fieldIdx <= 10) {
-            // Sıradaki token başı — " veya sayı veya null veya true/false
+            // Next token start — " or number or null or true/false
             while (*tokStart == ' ' || *tokStart == ',') tokStart++;
             if (*tokStart == '\0') break;
 
             char *tokEnd;
             if (*tokStart == '"') {
-                // String değer
+                // String value
                 tokStart++;
                 tokEnd = strchr(tokStart, '"');
                 if (!tokEnd) break;
@@ -400,7 +436,7 @@ bool netFetchAircraft() {
                 }
                 tokStart = tokEnd + 1;
             } else {
-                // Sayı, null, true, false
+                // Number, null, true, false
                 tokEnd = strchr(tokStart, ',');
                 if (!tokEnd) tokEnd = strchr(tokStart, '\0');
                 int slen = tokEnd - tokStart;
@@ -410,13 +446,13 @@ bool netFetchAircraft() {
                 valBuf[slen] = '\0';
 
                 if (strncmp(valBuf, "null", 4) == 0) {
-                    // null — atla
+                    // null — skip
                 } else if (strncmp(valBuf, "true", 4) == 0) {
                     if (fieldIdx == 8) a.on_ground = true;
                 } else if (strncmp(valBuf, "false", 5) == 0) {
                     if (fieldIdx == 8) a.on_ground = false;
                 } else {
-                    // Sayı
+                    // Number
                     float val = strtof(valBuf, nullptr);
                     switch (fieldIdx) {
                         case 5:  a.lon = val; break;
@@ -431,36 +467,36 @@ bool netFetchAircraft() {
             fieldIdx++;
         }
 
-        // Pozisyonu var mı? (lat/lon null olamaz)
+        // Does it have a position? (lat/lon cannot be null)
         if (a.lat != 0 || a.lon != 0) {
             a.on_screen = false;
-            a.last_update_ms = millis();  // Interpolation için zaman damgası
+            a.last_update_ms = millis();  // Timestamp for interpolation
             count++;
         }
 
         p = arrayEnd + 1;
-        // Sıradaki virgülü atla
+        // Skip next comma
         while (*p && *p != ',' && *p != ']') p++;
         if (*p == ',') p++;
     }
 
-    // buf statik — free etme, bir sonraki poll'de tekrar kullan
+    // buf is static — do not free, reuse on next poll
 
     if (g_aircraftMutex != NULL) {
         if (xSemaphoreTake(g_aircraftMutex, portMAX_DELAY) == pdTRUE) {
-            // Seçili uçağın ICAO kodunu kaydet
+            // Save selected aircraft ICAO code
             char selectedIcao[20] = {0};
             if (g_selectedIdx >= 0 && g_selectedIdx < g_aircraftCount) {
                 strncpy(selectedIcao, g_aircraft[g_selectedIdx].icao24, 19);
             }
 
-            // Yeni listeyi kopyala
+            // Copy new list
             memcpy(g_aircraft, s_tempAircraft, count * sizeof(Aircraft));
             g_aircraftCount = count;
             g_dataValid = true;
             g_lastUpdate_ms = millis();
 
-            // Yeni listede eski uçağı bul ve seçimi güncelle
+            // Find old aircraft in new list and update selection
             int newSelectedIdx = -1;
             if (selectedIcao[0] != '\0') {
                 for (int i = 0; i < count; i++) {
@@ -475,7 +511,7 @@ bool netFetchAircraft() {
             xSemaphoreGive(g_aircraftMutex);
         }
     } else {
-        // Fallback (Mutex yoksa)
+        // Fallback (if no Mutex)
         char selectedIcao[20] = {0};
         if (g_selectedIdx >= 0 && g_selectedIdx < g_aircraftCount) {
             strncpy(selectedIcao, g_aircraft[g_selectedIdx].icao24, 19);
@@ -496,8 +532,8 @@ bool netFetchAircraft() {
         g_selectedIdx = newSelectedIdx;
     }
 
-    Serial.print("[NET] Manuel parser: ");
+    Serial.print("[NET] Manual parser: ");
     Serial.print(count);
-    Serial.println(" ucak alindi");
+    Serial.println(" aircraft received");
     return true;
 }

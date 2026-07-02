@@ -1,14 +1,15 @@
-// ============================================================
-//  E-OS FLIGHT TRACKER — Kontrol (Joystick + Butonlar)
+﻿// ============================================================
+//  ESP32 FLIGHT TRACKER V1.1 — Control (Joystick + Buttons)
 //
-//  Kontroller:
-//    Joystick ^v<> : Harita gezme (pan)
+//  Controls:
+//    Joystick ^v<> : Map panning
 //    BTN_A : Zoom in (+)
 //    BTN_B : Zoom out (-)
-//    BTN_C : En yakın uçağı seç / seçimi kaldır
-//    Joystick SW : Reset viewport (varsayılan Türkiye)
+//    BTN_C : Select nearest aircraft / Deselect
+//    BTN_D : (Not used in standalone port)
+//    Joystick SW : Reset viewport (Default Center)
 //
-//  NVS'te son viewport kaydedilir — cihaz açılınca aynı yerde başlasın
+//  Viewport state is saved in NVS — restores on next boot
 // ============================================================
 
 #include "flight_internal.h"
@@ -17,7 +18,7 @@ static uint32_t s_lastPanMove = 0;
 static bool     s_swPressed = false;
 
 // ══════════════════════════════════════════════════════════════
-//  ctrlLoadView — NVS'ten viewport + ses oku
+//  ctrlLoadView — Read viewport + sound from NVS
 // ══════════════════════════════════════════════════════════════
 void ctrlLoadView() {
     Preferences prefs;
@@ -27,8 +28,12 @@ void ctrlLoadView() {
     g_view.zoom       = prefs.getInt(NVS_KEY_ZOOM, DEFAULT_ZOOM);
     prefs.end();
 
+    // Read global OS settings (Inherited from Launcher, default true)
+    prefs.begin("os", true);
+    g_soundEnabled = prefs.getBool("sound_en", true);
+    prefs.end();
 
-    // Sınır kontrolü
+    // Boundary checks
     if (g_view.zoom < 1) g_view.zoom = 1;
     if (g_view.zoom > 10) g_view.zoom = 10;
     if (g_view.center_lat < -85) g_view.center_lat = -85;
@@ -38,7 +43,7 @@ void ctrlLoadView() {
 }
 
 // ══════════════════════════════════════════════════════════════
-//  ctrlSaveView — NVS'e viewport kaydet
+//  ctrlSaveView — Save viewport to NVS
 // ══════════════════════════════════════════════════════════════
 void ctrlSaveView() {
     Preferences prefs;
@@ -46,16 +51,16 @@ void ctrlSaveView() {
     prefs.putFloat(NVS_KEY_LAT, g_view.center_lat);
     prefs.putFloat(NVS_KEY_LON, g_view.center_lon);
     prefs.putInt(NVS_KEY_ZOOM, g_view.zoom);
-    // Ses (sound_en) ayarı Launcher'a ait olduğu için burada üzerine yazmıyoruz
+    // Sound setting (sound_en) is not overwritten here
     prefs.end();
 }
 
 // ══════════════════════════════════════════════════════════════
-//  ctrlHandleJoystick — Harita gezme (pan)
-//  Joystick X/Y → enlem/boylam merkezini kaydır
-//  Debounce: 100ms (akıcı ama çok hızlı değil)
+//  ctrlHandleJoystick — Map Panning
+//  Joystick X/Y → shift lat/lon center
+//  Debounce: 100ms (smooth but not too fast)
 //
-//  Pan hızı zoom'a göre ayarlanır — yüksek zoom'da daha küçük adım
+//  Pan speed is scaled with zoom — smaller steps at higher zoom
 // ══════════════════════════════════════════════════════════════
 void ctrlHandleJoystick() {
     uint32_t now = millis();
@@ -65,23 +70,23 @@ void ctrlHandleJoystick() {
     int jy = analogRead(JOY_Y) - g_joyCenterY;
 
     bool moved = false;
-    // Pan adımı — zoom'a göre
-    // zoom 1: 30°/adım, zoom 10: 0.05°/adım
+    // Pan step — based on zoom level
+    // zoom 1: 30°/step, zoom 10: 0.05°/step
     float panStep = 30.0f / powf(2.0f, g_view.zoom - 1);
     if (panStep < 0.01f) panStep = 0.01f;
 
-    // X ekseni → boylam (sağ=doğu artı, sol=batı eksi)
+    // X axis → longitude (right=east positive, left=west negative)
     if (abs(jx) > 500) {
         g_view.center_lon += (jx > 0 ? panStep : -panStep);
-        // Sarmala -180..180
+        // Wrap around -180..180
         if (g_view.center_lon > 180) g_view.center_lon -= 360;
         if (g_view.center_lon < -180) g_view.center_lon += 360;
         moved = true;
     }
 
-    // Y ekseni → enlem (yukarı=kuzey artı, aşağı=güney eksi)
-    // TFT'de Y yukarı eksi → analogRead yukarı az değeri
-    // Ama joystick merkezi çıkarınca: yukarı → jy negatif
+    // Y axis → latitude (up=north positive, down=south negative)
+    // TFT Y grows downwards → analogRead up has lower value
+    // But after subtracting center: up → jy negative
     if (abs(jy) > 500) {
         g_view.center_lat += (jy < 0 ? panStep : -panStep);
         if (g_view.center_lat > 85) g_view.center_lat = 85;
@@ -91,24 +96,24 @@ void ctrlHandleJoystick() {
 
     if (moved) {
         s_lastPanMove = now;
-        if (g_soundEnabled) tone(BUZZER, 600, 15);
+        if (g_soundEnabled) tone(BUZZER, 392, 20);
     }
 
-    // Joystick SW (bas) — viewport reset
+    // Joystick SW (press) — reset viewport
     if (digitalRead(JOY_SW) == LOW && !s_swPressed) {
         s_swPressed = true;
         g_view.center_lat = DEFAULT_CENTER_LAT;
         g_view.center_lon = DEFAULT_CENTER_LON;
         g_view.zoom = DEFAULT_ZOOM;
         g_selectedIdx = -1;
-        if (g_soundEnabled) tone(BUZZER, 800, 40);
+        if (g_soundEnabled) tone(BUZZER, 587, 40);
         ctrlSaveView();
     }
     if (digitalRead(JOY_SW) == HIGH) s_swPressed = false;
 }
 
 // ══════════════════════════════════════════════════════════════
-//  ctrlHandleButtons — Buton girişleri
+//  ctrlHandleButtons — Button Inputs
 // ══════════════════════════════════════════════════════════════
 void ctrlHandleButtons() {
     // BTN_A: Zoom in
@@ -117,7 +122,7 @@ void ctrlHandleButtons() {
         if (!digitalRead(BTN_A)) {
             if (g_view.zoom < 10) {
                 g_view.zoom++;
-                if (g_soundEnabled) tone(BUZZER, 1200, 30);
+                if (g_soundEnabled) tone(BUZZER, 659, 30);
             }
             ctrlSaveView();
             while (!digitalRead(BTN_A)) delay(30);
@@ -130,42 +135,46 @@ void ctrlHandleButtons() {
         if (!digitalRead(BTN_B)) {
             if (g_view.zoom > 1) {
                 g_view.zoom--;
-                if (g_soundEnabled) tone(BUZZER, 900, 30);
+                if (g_soundEnabled) tone(BUZZER, 392, 30);
             }
             ctrlSaveView();
             while (!digitalRead(BTN_B)) delay(30);
         }
     }
 
-    // BTN_C: En yakın uçağı seç / seçimi kaldır
+    // BTN_C: Select nearest aircraft / Deselect
     if (!digitalRead(BTN_C)) {
         delay(50);
         if (!digitalRead(BTN_C)) {
             if (g_selectedIdx >= 0) {
-                // Zaten seçili → kaldır
+                // Already selected → deselect
                 g_selectedIdx = -1;
                 if (g_soundEnabled) tone(BUZZER, 400, 30);
             } else {
-                // En yakını seç
+                // Select nearest
                 ctrlSelectNearest();
                 if (g_selectedIdx >= 0 && g_soundEnabled) {
-                    tone(BUZZER, 1500, 40);
+                    tone(BUZZER, 784, 40);
                 }
             }
             while (!digitalRead(BTN_C)) delay(30);
         }
     }
-
 }
 
 // ══════════════════════════════════════════════════════════════
-//  ctrlSelectNearest — Ekranda ekran merkezine en yakın uçağı seç
+//  ctrlSelectNearest — Select aircraft closest to screen center
+//  Mutex protected — prevents conflict with fetch (Core 0)
 // ══════════════════════════════════════════════════════════════
 void ctrlSelectNearest() {
     int centerX = SCR_W / 2;
     int centerY = SCR_H / 2;
     int bestIdx = -1;
     int bestDist = 99999;
+
+    if (g_aircraftMutex != NULL) {
+        xSemaphoreTake(g_aircraftMutex, portMAX_DELAY);
+    }
 
     for (int i = 0; i < g_aircraftCount; i++) {
         if (!g_aircraft[i].on_screen) continue;
@@ -176,6 +185,10 @@ void ctrlSelectNearest() {
             bestDist = dist;
             bestIdx = i;
         }
+    }
+
+    if (g_aircraftMutex != NULL) {
+        xSemaphoreGive(g_aircraftMutex);
     }
 
     g_selectedIdx = bestIdx;

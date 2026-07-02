@@ -4,7 +4,7 @@ A near real-time, live Flight Tracker built for the ESP32-S3. This project utili
 
 It was originally built as a module for a custom handheld game console, but has been extracted here as a standalone project for anyone to build and enjoy!
 
-## Features 🌟
+## Features 
 
 - **Dual-Core Architecture (FreeRTOS):**
   - **Core 0:** Dedicated to networking. It handles downloading and parsing huge chunked JSON files from the OpenSky API without blocking the UI.
@@ -25,7 +25,7 @@ It was originally built as a module for a custom handheld game console, but has 
 - **Persistent Tracking:**
   - When the OpenSky API refetches data (every 120s), the tracker remembers your selected aircraft by its unique ICAO24 transponder code, re-selecting it seamlessly.
 
-## Project Structure 📂
+## Project Structure 
 
 - `ESP32-Flight-Tracker.ino` - The main application entry point and FreeRTOS task manager.
 - `flight_config.h` - Contains your WiFi credentials, API secrets, and polling intervals.
@@ -41,7 +41,7 @@ It was originally built as a module for a custom handheld game console, but has 
 - `generate_airplane.py` - A python utility script (optional) to regenerate or modify aircraft sprites.
 - `SD_Card_Files/` - Contains `regional.bin` (6.5MB) and `world.bin` (256KB) that MUST be copied to your MicroSD Card.
 
-## Hardware Requirements 🛠️
+## Hardware Requirements 
 
 - **Microcontroller:** ESP32-S3 (Requires minimum 8MB PSRAM)
 - **Displays:**
@@ -53,7 +53,7 @@ It was originally built as a module for a custom handheld game console, but has 
 
 *Note: You can easily change the pin definitions in `hardware_config.h` to match your own wiring!*
 
-## Arduino IDE Settings ⚙️
+## Arduino IDE Settings 
 
 To successfully compile this project for the ESP32-S3, make sure your settings in **Tools** match the following (adjust PSRAM/Flash type based on your specific ESP32-S3 board):
 
@@ -63,7 +63,7 @@ To successfully compile this project for the ESP32-S3, make sure your settings i
 - **PSRAM:** **OPI PSRAM** or **QSPI PSRAM** *(CRITICAL: Must be Enabled! Maps are loaded into PSRAM)*
 - **USB CDC On Boot:** Enabled (Recommended for seeing Serial Monitor logs)
 
-## Setup & Installation 🚀
+## Setup & Installation 
 
 1. Clone or download this repository.
 2. Open `ESP32-Flight-Tracker.ino` in the Arduino IDE.
@@ -75,10 +75,43 @@ To successfully compile this project for the ESP32-S3, make sure your settings i
 5. Copy the map binary files (`regional.bin` and `world.bin`) from the `SD_Card_Files` folder into the root directory of your MicroSD card.
 6. Compile and upload to your ESP32-S3!
 
-## Controls 🎮
+## Controls 
 
 - **Joystick X/Y:** Pan the map (East/West, North/South)
 - **Joystick Click:** Reset Viewport to default center
 - **BTN A:** Zoom In
-- **BTN B:** Zoom Out
 - **BTN C:** Select nearest aircraft to center / Deselect
+
+## What's New in v1.1 
+
+**WiFi Connection Optimization (10-12s → 0s)**
+- `WiFi.persistent(false)` — Disabled NVS flash writes
+- `WIFI_PS_NONE` — Disabled modem sleep (no beacon delay)
+- `WIFI_FAST_SCAN` — Connect to first found AP instead of full channel scan
+- `WIFI_POWER_19_5dBm` — Max TX power
+- `WiFi.disconnect(true, true)` — Clear stale network records
+- WiFi now starts in background during SD card loading (`netBeginWiFi` + `netWaitWiFi`)
+
+**HTTP/Stream Optimization**
+- `http.useHTTP10(true)` — Completely bypassed chunked encoding
+- Removed 60-line manual chunked parser
+- Idle timeout (300ms) for instant exit when data finishes
+- Reduced PSRAM buffers from 500KB x2 to 500KB x1
+
+**SD Card Optimization**
+- 10 MHz → 40 MHz (closed before WiFi, no EMI)
+- Removed 16KB intermediate buffer, direct PSRAM write
+- 64KB chunk + `vTaskDelay(1)` (feeds WDT + WiFi task)
+- `MALLOC_CAP_32BIT` aligned allocation
+
+**Code Quality / Safety**
+- WiFi callback volatile + flag pattern (race condition fix)
+- `ensureBuffers()` memory leak fix
+- `ctrlSelectNearest()` mutex protection added
+- `configTime()` made non-blocking (~0.3s saved)
+- Reduced setup `delay()` calls (500→300ms, 50→20ms, 100→50ms)
+
+**UX Improvement**
+- Map displayed immediately without waiting for WiFi/OpenSky
+- Added timing indicators to serial log
+- **Result: Boot time 30s → 15s**
