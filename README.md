@@ -116,7 +116,7 @@ To successfully compile this project for the ESP32-S3, make sure your settings i
 - 10 MHz → 40 MHz (closed before WiFi, no EMI)
 - Removed 16KB intermediate buffer, direct PSRAM write
 - 64KB chunk + `vTaskDelay(1)` (feeds WDT + WiFi task)
-- `MALLOC_CAP_32BIT` aligned allocation
+- `MALLOC_CAP_32BIT` aligned allocation 
 
 **Code Quality / Safety**
 - WiFi callback volatile + flag pattern (race condition fix)
