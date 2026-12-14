@@ -1,0 +1,40 @@
+# Your private credentials (copy flight_secrets.h.example to flight_secrets.h)
+flight_secrets.h
+.env
+.env.*
+
+# Build output (arduino-cli / PlatformIO / Arduino IDE export)
+build/
+.pio/
+*.ino.bin
+*.ino.elf
+*.ino.map
+*.ino.bootloader.bin
+*.ino.partitions.bin
+*.ino.merged.bin
+
+# tools/device_test.py output (screenshots, serial log)
+device_test_out/
+
+# tools/generate_overlay.py download cache (Natural Earth, OurAirports)
+tools/.cache/
+
+# generate_airplane.py preview sheets
+plane_preview_*.png
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Logs and backups
+*.log
+*.bak
+
+# OS / editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

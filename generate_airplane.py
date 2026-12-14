@@ -1,86 +1,183 @@
-from PIL import Image, ImageDraw, ImageFilter
+#!/usr/bin/env python3
+# generate_airplane.py - OPTIONAL helper that regenerates the aircraft sprites
+# (72 rotation frames x 4 altitude colours, plus one alpha mask):
+#   flight_plane_frames.h        15x15  PLANE_FRAMES_RGB / PLANE_FRAMES_ALPHA
+#   flight_plane_frames_small.h  11x11  PLANE_SMALL_RGB / PLANE_SMALL_ALPHA
+#                                       (zoom <= PLANE_SMALL_MAX_ZOOM)
+# Both sets come from the same silhouette, drawn once at 60x60 and
+# downscaled, so they only differ in size.
+#
+# Requires Python 3 and Pillow:   pip install Pillow
+# Run it from anywhere:           python generate_airplane.py
+#   python generate_airplane.py           -> both headers
+#   python generate_airplane.py small     -> only the small header
+#   python generate_airplane.py big       -> only the 15x15 header
+#   python generate_airplane.py preview   -> sprite sheets (PNG) in the
+#                                            current folder, no headers
+# The output is written next to this script.
+import argparse
+import sys
+from pathlib import Path
 
-w, h = 15, 15
-cx, cy = w*2, h*2
+try:
+    from PIL import Image, ImageDraw
+except ImportError:
+    Image = None
+    ImageDraw = None
+
+HERE = Path(__file__).parent
+BIG_SIZE = 15
+SMALL_SIZE = 11
+CANVAS = 60        # silhouette canvas (4x the big sprite)
+
 outline = (30, 30, 30, 255) # Dark gray
 
 colors = [
-    (255, 200, 0, 255),    # 0: Sari (< 15k ft)
-    (50, 205, 50, 255),    # 1: Yesil (15k - 25k ft)
-    (0, 150, 255, 255),    # 2: Mavi (25k - 35k ft)
-    (255, 0, 200, 255)     # 3: Mor/Pembe (> 35k ft)
+    (255, 200, 0, 255),    # 0: Yellow (< 15k ft)
+    (50, 205, 50, 255),    # 1: Green (15k - 25k ft)
+    (0, 150, 255, 255),    # 2: Blue (25k - 35k ft)
+    (255, 0, 200, 255)     # 3: Purple/Magenta (> 35k ft)
 ]
 
-with open("flight_plane_frames.h", "w") as f:
-    f.write("#pragma once\n\n")
-    f.write("#include <stdint.h>\n\n")
-    f.write(f"const uint16_t PLANE_FRAMES_RGB[4][72][{w*h}] = {{\n")
-    
-    alpha_data = [] # We only need one alpha array since it's the same for all colors
-    
+
+def silhouette(color):
+    """Aircraft (pointing north) in `color` with a dark outline, CANVAS x CANVAS."""
+    cx = cy = CANVAS // 2
+    base = Image.new('RGBA', (CANVAS, CANVAS), (0,0,0,0))
+    d = ImageDraw.Draw(base)
+
+    # Fuselage
+    d.line((cx, cy-18, cx, cy+18), fill=color, width=8)
+    d.ellipse((cx-4, cy-22, cx+3, cy-10), fill=color) # nose
+    d.ellipse((cx-4, cy+10, cx+3, cy+20), fill=color) # tail round
+
+    # Main Wings
+    d.polygon([(cx, cy-10), (cx-24, cy-2), (cx-24, cy+4), (cx, cy+0)], fill=color)
+    d.polygon([(cx, cy-10), (cx+24, cy-2), (cx+24, cy+4), (cx, cy+0)], fill=color)
+
+    # Tail Wings
+    d.polygon([(cx, cy+14), (cx-10, cy+18), (cx-10, cy+22), (cx, cy+20)], fill=color)
+    d.polygon([(cx, cy+14), (cx+10, cy+18), (cx+10, cy+22), (cx, cy+20)], fill=color)
+
+    # Engines
+    d.ellipse((cx-16, cy-8, cx-6, cy+2), fill=color)
+    d.ellipse((cx+6, cy-8, cx+16, cy+2), fill=color)
+
+    # Outline
+    outline_base = Image.new('RGBA', (CANVAS, CANVAS), (0,0,0,0))
+    d_out = ImageDraw.Draw(outline_base)
+    d_out.line((cx, cy-18, cx, cy+18), fill=outline, width=12)
+    d_out.ellipse((cx-6, cy-24, cx+5, cy-8), fill=outline)
+    d_out.ellipse((cx-6, cy+8, cx+5, cy+22), fill=outline)
+    d_out.polygon([(cx, cy-12), (cx-26, cy-1), (cx-26, cy+7), (cx, cy+2)], fill=outline)
+    d_out.polygon([(cx, cy-12), (cx+26, cy-1), (cx+26, cy+7), (cx, cy+2)], fill=outline)
+    d_out.polygon([(cx, cy+12), (cx-12, cy+19), (cx-12, cy+24), (cx, cy+22)], fill=outline)
+    d_out.polygon([(cx, cy+12), (cx+12, cy+19), (cx+12, cy+24), (cx, cy+22)], fill=outline)
+    d_out.ellipse((cx-18, cy-10, cx-4, cy+4), fill=outline)
+    d_out.ellipse((cx+4, cy-10, cx+18, cy+4), fill=outline)
+
+    return Image.alpha_composite(outline_base, base)
+
+
+def frames(size):
+    """Yield (color index, angle index, size x size RGBA image) for all 4 x 72 frames."""
     for c_idx, color in enumerate(colors):
-        base = Image.new('RGBA', (w*4, h*4), (0,0,0,0))
-        d = ImageDraw.Draw(base)
-
-        # Fuselage
-        d.line((cx, cy-18, cx, cy+18), fill=color, width=8)
-        d.ellipse((cx-4, cy-22, cx+3, cy-10), fill=color) # nose
-        d.ellipse((cx-4, cy+10, cx+3, cy+20), fill=color) # tail round
-
-        # Main Wings
-        d.polygon([(cx, cy-10), (cx-24, cy-2), (cx-24, cy+4), (cx, cy+0)], fill=color)
-        d.polygon([(cx, cy-10), (cx+24, cy-2), (cx+24, cy+4), (cx, cy+0)], fill=color)
-
-        # Tail Wings
-        d.polygon([(cx, cy+14), (cx-10, cy+18), (cx-10, cy+22), (cx, cy+20)], fill=color)
-        d.polygon([(cx, cy+14), (cx+10, cy+18), (cx+10, cy+22), (cx, cy+20)], fill=color)
-
-        # Engines
-        d.ellipse((cx-16, cy-8, cx-6, cy+2), fill=color)
-        d.ellipse((cx+6, cy-8, cx+16, cy+2), fill=color)
-
-        # Outline
-        outline_base = Image.new('RGBA', (w*4, h*4), (0,0,0,0))
-        d_out = ImageDraw.Draw(outline_base)
-        d_out.line((cx, cy-18, cx, cy+18), fill=outline, width=12)
-        d_out.ellipse((cx-6, cy-24, cx+5, cy-8), fill=outline)
-        d_out.ellipse((cx-6, cy+8, cx+5, cy+22), fill=outline)
-        d_out.polygon([(cx, cy-12), (cx-26, cy-1), (cx-26, cy+7), (cx, cy+2)], fill=outline)
-        d_out.polygon([(cx, cy-12), (cx+26, cy-1), (cx+26, cy+7), (cx, cy+2)], fill=outline)
-        d_out.polygon([(cx, cy+12), (cx-12, cy+19), (cx-12, cy+24), (cx, cy+22)], fill=outline)
-        d_out.polygon([(cx, cy+12), (cx+12, cy+19), (cx+12, cy+24), (cx, cy+22)], fill=outline)
-        d_out.ellipse((cx-18, cy-10, cx-4, cy+4), fill=outline)
-        d_out.ellipse((cx+4, cy-10, cx+18, cy+4), fill=outline)
-
-        final_base = Image.alpha_composite(outline_base, base)
-        
-        f.write("    {\n") # Start color array
+        final_base = silhouette(color)
         for angle_idx in range(72):
-            angle = angle_idx * 5
-            rotated = final_base.rotate(-angle, resample=Image.BICUBIC, expand=False)
-            downscaled = rotated.resize((w, h), resample=Image.LANCZOS)
-            
+            rotated = final_base.rotate(-angle_idx * 5, resample=Image.BICUBIC, expand=False)
+            yield c_idx, angle_idx, rotated.resize((size, size), resample=Image.LANCZOS)
+
+
+def write_header(path, size, rgb_name, alpha_name, size_name=None):
+    n = size * size
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("#pragma once\n\n")
+        f.write("#include <stdint.h>\n\n")
+        f.write("// Generated by generate_airplane.py - do not edit by hand.\n")
+        if size_name:
+            f.write(f"#define {size_name} {size}\n")
+        f.write("\n")
+        f.write(f"const uint16_t {rgb_name}[4][72][{n}] = {{\n")
+
+        alpha_data = [] # We only need one alpha array since it's the same for all colors
+        for c_idx, angle_idx, img in frames(size):
+            if angle_idx == 0:
+                f.write("    {\n") # Start color array
             rgb_line = []
             alpha_line = []
-            for y in range(h):
-                for x in range(w):
-                    r, g, b, a = downscaled.getpixel((x, y))
+            for y in range(size):
+                for x in range(size):
+                    r, g, b, a = img.getpixel((x, y))
                     # BGR swap for TFT_eSPI
                     rgb565 = ((b & 0xF8) << 8) | ((g & 0xFC) << 3) | (r >> 3)
                     rgb_line.append(f"0x{rgb565:04X}")
                     if c_idx == 0:
                         alpha_line.append(str(a))
-            
             f.write("        { " + ", ".join(rgb_line) + " },\n")
             if c_idx == 0:
                 alpha_data.append("    { " + ", ".join(alpha_line) + " },\n")
-        f.write("    },\n") # End color array
-        
-    f.write("};\n\n")
-    
-    f.write(f"const uint8_t PLANE_FRAMES_ALPHA[72][{w*h}] = {{\n")
-    for a in alpha_data:
-        f.write(a)
-    f.write("};\n")
+            if angle_idx == 71:
+                f.write("    },\n") # End color array
+        f.write("};\n\n")
 
-print("Generated new passenger jet frames with 4 altitude colors.")
+        f.write(f"const uint8_t {alpha_name}[72][{n}] = {{\n")
+        for a in alpha_data:
+            f.write(a)
+        f.write("};\n")
+    print(f"Generated {size}x{size} aircraft frames with 4 altitude colors -> {path}")
+
+
+def write_preview(size, scale=8):
+    """Sprite sheet: 4 colour rows x 18 headings (every 20 deg) on map-like
+    backgrounds, magnified `scale` times (nearest neighbour)."""
+    picks = range(0, 72, 4)
+    cell = size + 4
+    bgs = [(20, 40, 90), (60, 90, 50), (150, 140, 110)]  # sea, land, light terrain
+    sheet = Image.new('RGB', (cell * len(picks), cell * 4 * len(bgs)))
+    imgs = {(c, a): img for c, a, img in frames(size) if a in picks}
+    for b_idx, bg in enumerate(bgs):
+        for c in range(4):
+            for col, a in enumerate(picks):
+                tile = Image.new('RGBA', (cell, cell), bg + (255,))
+                tile.alpha_composite(imgs[(c, a)], (2, 2))
+                sheet.paste(tile.convert('RGB'), (col * cell, (b_idx * 4 + c) * cell))
+    out = Path(f"plane_preview_{size}.png")
+    sheet.resize((sheet.width * scale, sheet.height * scale), Image.NEAREST).save(out)
+    sheet.save(Path(f"plane_preview_{size}_1x.png"))
+    print(f"Preview -> {out.resolve()}")
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(
+        description="Regenerate aircraft sprite headers (flight_plane_frames.h and "
+                    "flight_plane_frames_small.h) or PNG preview sheets."
+    )
+    p.add_argument(
+        "mode",
+        nargs="?",
+        default="all",
+        choices=("all", "big", "small", "preview"),
+        help="what to generate: 'all' both headers (default), 'big' 15x15 header, "
+             "'small' 11x11 header, or 'preview' PNG sprite sheets in current folder",
+    )
+    return p.parse_args(argv)
+
+
+def main(argv=None):
+    a = parse_args(argv)
+    if Image is None:
+        sys.exit("Missing package: Pillow. Install it with:  pip install Pillow")
+    if a.mode == "preview":
+        for s in (9, 11, BIG_SIZE):
+            write_preview(s)
+        return
+    if a.mode in ("all", "big"):
+        write_header(HERE / "flight_plane_frames.h", BIG_SIZE,
+                     "PLANE_FRAMES_RGB", "PLANE_FRAMES_ALPHA")
+    if a.mode in ("all", "small"):
+        write_header(HERE / "flight_plane_frames_small.h", SMALL_SIZE,
+                     "PLANE_SMALL_RGB", "PLANE_SMALL_ALPHA", "PLANE_SMALL_SIZE")
+
+
+if __name__ == "__main__":
+    main()
